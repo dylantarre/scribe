@@ -59,3 +59,21 @@ test("reports each repair category for the cleanup audit", () => {
     rogue_comma_after_feel_like: 1,
   });
 });
+
+test("repairs commas inside music phrases while keeping the spoken words", () => {
+  const cases = [
+    ["As opposed to, the actual style.", "As opposed to the actual style."],
+    ["The length of, the studio original.", "The length of the studio original."],
+    ["A song where the, vocals get louder.", "A song where the vocals get louder."],
+    ["The band I grew up with, the one from Leeds, played.", "The band I grew up with, the one from Leeds, played."],
+    ["Speaking of, my favorite band just released a record.", "Speaking of, my favorite band just released a record."],
+    ["That is the, the chorus.", "That is the, the chorus."],
+    ["I put on Kid A, the album.", "I put on Kid A, the album."],
+    ["In terms of, I think, the sound.", "In terms of, I think, the sound."],
+  ];
+  for (const [source, expected] of cases) {
+    const result = repairRogueTranscriptCommas(source);
+    assert.equal(result.text, expected);
+    assert.equal(repairRogueTranscriptCommas(result.text).text, expected);
+  }
+});

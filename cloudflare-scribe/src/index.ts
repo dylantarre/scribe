@@ -1,3 +1,4 @@
+import { editorVerifiedArtistPatches, roundupTrackCredits } from "./transcript_artist_credits";
 import { Buffer } from "node:buffer";
 import { Container, getContainer } from "@cloudflare/containers";
 import { DurableObject, WorkflowEntrypoint, WorkflowEvent, WorkflowStep, WorkflowStepConfig } from "cloudflare:workers";
@@ -5,12 +6,14 @@ import { detectRogueTranscriptCommaRules, repairRogueTranscriptCommas } from "./
 import {
   compareTranscriptVersions,
   extractGhostTranscriptText,
-  learningPatchIsAllowedFillerRemoval,
-  learningPatchPreservesWords,
+  applyTranscriptLearningPatch,
   transcriptLearningWords,
+  parseTranscriptLearningPatches,
+  type TranscriptLearningPatch,
   type TranscriptLearningChange,
   type TranscriptLearningComparison,
 } from "./transcript_learning";
+import { entityPattern, escapeRegExp, isAlreadyWrapped, quoteEscapedTrackTitle } from "./transcript_track_titles";
 import { ghostAutomationWriteDecision } from "./ghost_automation_ownership";
 import {
   buildEditorialSplitDecision,
@@ -192,15 +195,6 @@ interface TranscriptLearningRule {
   examples: number;
 }
 
-interface TranscriptLearningPatch {
-  blockId: string;
-  find: string;
-  replace: string;
-  category: "correction" | "filler_removal" | "punctuation";
-  reason?: string;
-  confidence?: number;
-}
-
 interface AppliedTranscriptLearningPatch extends TranscriptLearningPatch {
   applied: number;
 }
@@ -226,6 +220,7 @@ interface GlossaryResult {
   terms: string[];
   inferredArtist?: string;
   inferredAlbum?: string;
+  creditedArtists?: string[];
   musicbrainzReleases: Array<Record<string, unknown>>;
   sources: string[];
 }
@@ -268,6 +263,7 @@ interface TranscriptBlock {
 }
 
 interface EntityCorrectionPatch {
+  source?: "editor_verified_artist";
   find: string;
   replace: string;
   occurrences?: "first" | "all" | number;
@@ -401,7 +397,7 @@ interface TranscriptPublicationReview {
 }
 
 const STYLE_GUIDE_VERSION = "the-needle-drop-2026-08-04.3";
-const TRANSCRIPT_LEARNING_PIPELINE_VERSION = "human-benchmark-v1";
+const TRANSCRIPT_LEARNING_PIPELINE_VERSION = "human-benchmark-v2";
 
 const TRANSCRIPT_ENTITY_STYLE_RULES = [
   "Album, book, movie, TV show, and podcast titles use italic markers in plain text and <em> in Ghost HTML.",
@@ -1853,77 +1849,43 @@ async function correctTranscriptIfEnabled(
 
   const wordCount = transcriptWords(transcriptText).length;
   const maxCorrectionWords = Number(env.TRANSCRIPT_CORRECTION_MAX_WORDS || "") || 4500;
-  if (wordCount > maxCorrectionWords) {
-    await storeCorrectionSkipAudit(env, metadata.videoId, patchModel, "openrouter_patch_skipped_long_transcript", {
-      wordCount,
-      maxCorrectionWords,
-      reason: "Transcript exceeds bounded entity-correction size; stored raw transcript as corrected fallback.",
-    });
-    const key = await storeCorrectedTranscript(env, metadata.videoId, transcriptText, patchModel, "openrouter_patch_skipped_long_transcript");
-    return { key, text: transcriptText, skipped: false, patchSkipped: true };
-  }
-
-  let patchFailed = false;
-  const patchResult = await correctTranscriptWithEntityPatches(env, metadata, transcriptText, glossary, patchModel)
-    .catch((error) => {
-      console.warn("OpenRouter entity patch correction failed, storing raw transcript as corrected fallback", error);
-      patchFailed = true;
-      return undefined;
-    });
-  if (patchResult) {
-    await storeCorrectionPatchAudit(env, metadata.videoId, patchResult, patchModel);
-    if (patchResult.applied.length > 0) {
-      const key = await storeCorrectedTranscript(env, metadata.videoId, patchResult.text, patchModel, "openrouter_patch");
-      return { key, text: patchResult.text, skipped: false, patchApplied: true };
+  const overLimit = wordCount > maxCorrectionWords;
+  const credited = editorVerifiedArtistPatches(transcriptText, glossary.creditedArtists || []);
+  let modelPatches: EntityCorrectionPatch[] = [];
+  let modelFailed = false;
+  if (!overLimit) {
+    try {
+      modelPatches = await requestEntityCorrectionPatches(env, metadata, transcriptText, glossary, patchModel);
+    } catch (error) {
+      modelFailed = true;
+      console.warn("OpenRouter entity patch correction failed; retaining verified local corrections", error);
     }
-    const key = await storeCorrectedTranscript(env, metadata.videoId, transcriptText, patchModel, "openrouter_patch_noop");
-    return { key, text: transcriptText, skipped: false, patchApplied: false };
-  }
-  if (patchFailed) {
-    const key = await storeCorrectedTranscript(env, metadata.videoId, transcriptText, patchModel, "openrouter_patch_error_fallback");
-    return { key, text: transcriptText, skipped: false, patchErrorFallback: true };
   }
 
-  const response = await fetch(env.OPENROUTER_API_URL || "https://openrouter.ai/api/v1/chat/completions", {
-    method: "POST",
-    headers: openRouterHeaders(env),
-    signal: AbortSignal.timeout(openRouterRequestTimeoutMs(env)),
-    body: JSON.stringify({
-      model: env.TRANSCRIPT_CORRECTION_MODEL || "google/gemini-2.5-flash-lite",
-      temperature: 0,
-      max_tokens: Number(env.TRANSCRIPT_CORRECTION_MAX_OUTPUT_TOKENS || "") || 16000,
-      messages: [
-        {
-          role: "system",
-          content: `You correct music criticism transcripts. Correct only entity spelling, capitalization, and official stylization. Use the glossary and video metadata as source of truth.
-
-The Needle Drop transcript correction rules (${STYLE_GUIDE_VERSION}):
-${styleGuideBullets(TRANSCRIPT_ENTITY_CORRECTION_RULES)}
-
-Do not add, remove, duplicate, reorder, rewrite, paraphrase, summarize, smooth, censor, or change the speaker's wording. The output must contain the same spoken words in the same order except for entity spelling/stylization corrections. Do not add title quotes, italics, bold, Markdown, HTML, speaker labels, timestamps, headings, bullets, or non-entity formatting markers. Preserve paragraph breaks. Return only the corrected transcript text.`,
-        },
-        {
-          role: "user",
-          content: buildCorrectionPrompt(metadata, glossary, transcriptText),
-        },
-      ],
-    }),
-  });
-  if (!response.ok) throw new Error(`OpenRouter correction failed: ${response.status} ${await response.text()}`);
-
-  const payload = await response.json<Record<string, unknown>>();
-  const corrected = extractOpenRouterText(payload).trim() + "\n";
-  if (!correctionPreservesTranscriptShape(corrected, transcriptText)) {
-    console.warn("OpenRouter correction changed transcript shape, storing raw transcript as corrected fallback");
-    const key = await storeCorrectedTranscript(env, metadata.videoId, transcriptText, model, "validation_fallback");
-    return { key, text: transcriptText, skipped: false, validationFallback: true };
+  const patches = overLimit || modelFailed
+    ? credited
+    : [...credited, ...deterministicEntityCorrectionPatches(transcriptText, glossary), ...modelPatches];
+  const result = applyEntityCorrectionPatches(transcriptText, patches, glossary);
+  const modelStatus = overLimit ? "skipped_long_transcript" : modelFailed ? "error" : "completed";
+  let source = "openrouter_patch_noop";
+  if (result.applied.length) {
+    source = result.applied.every((patch) => patch.source === "editor_verified_artist")
+      ? "editor_verified_artist" : "openrouter_patch";
+  } else if (overLimit) {
+    source = "openrouter_patch_skipped_long_transcript";
+  } else if (modelFailed) {
+    source = "openrouter_patch_error_fallback";
   }
-
-  const key = await storeCorrectedTranscript(env, metadata.videoId, corrected, model, "openrouter");
-  return { key, text: corrected, skipped: false };
+  await storeCorrectionPatchAudit(env, metadata.videoId, result, patchModel, source, modelStatus,
+    overLimit ? { wordCount, maxCorrectionWords } : {});
+  const key = await storeCorrectedTranscript(env, metadata.videoId, result.text, patchModel, source);
+  return {
+    key, text: result.text, skipped: false, patchApplied: result.applied.length > 0,
+    patchSkipped: overLimit, patchErrorFallback: modelFailed,
+  };
 }
 
-async function correctTranscriptWithEntityPatches(
+async function requestEntityCorrectionPatches(
   env: Env,
   metadata: VideoPayload,
   transcriptText: string,
@@ -1958,11 +1920,7 @@ Never add title quotes, italic markers, bold markers, Markdown, or HTML. Present
   if (!response.ok) throw new Error(`OpenRouter entity patch correction failed: ${response.status} ${await response.text()}`);
 
   const payload = await response.json<Record<string, unknown>>();
-  const patches = parseEntityCorrectionPatches(extractOpenRouterText(payload));
-  return applyEntityCorrectionPatches(transcriptText, [
-    ...deterministicEntityCorrectionPatches(transcriptText, glossary),
-    ...patches,
-  ], glossary);
+  return parseEntityCorrectionPatches(extractOpenRouterText(payload));
 }
 
 async function loadExistingCorrectedTranscript(env: Env, videoId: string, transcriptText: string) {
@@ -2305,11 +2263,11 @@ function applyEntityCorrectionPatches(transcriptText: string, patches: EntityCor
   for (const patch of patches) {
     const patchKey = `${normalizeEntityPatchTerm(patch.find)}=>${normalizeEntityPatchTerm(patch.replace)}`;
     const findKey = normalizeEntityPatchTerm(patch.find);
-    if (seenPatchKeys.has(patchKey)) {
+    if (!patch.source && seenPatchKeys.has(patchKey)) {
       rejected.push({ ...patch, rejectedReason: "duplicate_patch" });
       continue;
     }
-    if (seenFinds.has(findKey)) {
+    if (!patch.source && seenFinds.has(findKey)) {
       rejected.push({ ...patch, rejectedReason: "conflicting_patch_for_same_text" });
       continue;
     }
@@ -2403,6 +2361,8 @@ function validateEntityCorrectionPatch(patch: EntityCorrectionPatch, glossary: G
   const findWords = transcriptWords(patch.find);
   const replaceWords = transcriptWords(patch.replace);
   if (findWords.length === replaceWords.length) return undefined;
+  // Only the local metadata matcher can set source; model JSON never supplies it.
+  if (patch.source === "editor_verified_artist") return undefined;
   if (isKnownEntityTokenStylizationPatch(patch, glossary)) return undefined;
   return "word_count_changed";
 }
@@ -2564,8 +2524,12 @@ function replaceEntityPatchOccurrences(text: string, find: string, replace: stri
       cursor = index + find.length;
       continue;
     }
-    output += text.slice(cursor, index) + replace;
-    cursor = index + find.length;
+    const following = index + find.length;
+    // A sentence-ending period can also be the final dot in an official name.
+    const replacement = replace.endsWith(".") && text[following] === "." && text[following + 1] !== "."
+      ? replace.slice(0, -1) : replace;
+    output += text.slice(cursor, index) + replacement;
+    cursor = following;
     count += 1;
   }
 
@@ -2574,9 +2538,8 @@ function replaceEntityPatchOccurrences(text: string, find: string, replace: stri
 }
 
 function hasEntityPatchBoundary(text: string, index: number, length: number) {
-  const before = index > 0 ? text[index - 1] : "";
-  const after = index + length < text.length ? text[index + length] : "";
-  return !/[A-Za-z0-9$]/.test(before) && !/[A-Za-z0-9$]/.test(after);
+  return !/[\p{L}\p{N}\p{M}$]$/u.test(text.slice(0, index)) &&
+    !/^[\p{L}\p{N}\p{M}$]/u.test(text.slice(index + length));
 }
 
 function isPartOfLongerTitleLikePhrase(text: string, index: number, length: number) {
@@ -2602,37 +2565,12 @@ async function storeCorrectionPatchAudit(
   videoId: string,
   result: { text: string; applied: AppliedEntityCorrectionPatch[]; rejected: RejectedEntityCorrectionPatch[] },
   model: string,
-) {
-  const key = `transcripts/${videoId}.corrections.json`;
-  const body = JSON.stringify({
-    source: "openrouter_patch",
-    model,
-    applied: result.applied,
-    rejected: result.rejected,
-  }, null, 2);
-  await env.ASSETS.put(key, body, {
-    httpMetadata: { contentType: "application/json; charset=utf-8" },
-    customMetadata: { videoId, source: "openrouter_patch", model },
-  });
-  await upsertArtifact(env, videoId, "correction_patches", key, body.length, "application/json; charset=utf-8");
-  return key;
-}
-
-async function storeCorrectionSkipAudit(
-  env: Env,
-  videoId: string,
-  model: string,
   source: string,
-  details: Record<string, unknown>,
+  modelStatus: string,
+  details: { wordCount?: number; maxCorrectionWords?: number },
 ) {
   const key = `transcripts/${videoId}.corrections.json`;
-  const body = JSON.stringify({
-    source,
-    model,
-    applied: [],
-    rejected: [],
-    ...details,
-  }, null, 2);
+  const body = JSON.stringify({ source, model, modelStatus, ...details, applied: result.applied, rejected: result.rejected }, null, 2);
   await env.ASSETS.put(key, body, {
     httpMetadata: { contentType: "application/json; charset=utf-8" },
     customMetadata: { videoId, source, model },
@@ -3919,10 +3857,10 @@ async function requestTranscriptLearningPatches(
 
 The spoken-word sequence is immutable. Never insert, paraphrase, reorder, summarize, censor, or remove substantive wording. Allowed patch categories:
 - correction: only an exact find -> replace pair listed in the approved human corrections below.
-- filler_removal: only a narrow spoken filler such as uh, um, you know, or I guess. Never remove a clause or substantive phrase.
 - punctuation: punctuation and capitalization only; every word token must remain identical and in the same order.
 
-Use the exact blockId and an exact, uniquely occurring substring from that block. Keep patches local and under 180 characters. Prefer no patch whenever uncertain.`,
+Return one JSON object with a "patches" array. Each item requires the string fields "blockId", "category", "find", and "replace". For example: {"patches":[{"blockId":"0","category":"punctuation","find":"is, just","replace":"is just"}]}. Return {"patches":[]} when no patch is warranted.
+Use the exact blockId supplied with the text and an exact, uniquely occurring substring from that block. Keep patches local and under 180 characters. Prefer no patch whenever uncertain.`,
         },
         {
           role: "user",
@@ -3938,32 +3876,6 @@ ${JSON.stringify(blocks)}`,
   if (!response.ok) throw new Error(`Transcript learning model failed: ${response.status} ${await response.text()}`);
   const payload = await response.json<Record<string, unknown>>();
   return parseTranscriptLearningPatches(extractOpenRouterText(payload), transcriptLearningMaxPatches(env));
-}
-
-function parseTranscriptLearningPatches(value: string, maxPatches: number) {
-  const cleaned = value.trim().replace(/^```(?:json)?\s*/i, "").replace(/\s*```$/i, "");
-  const parsed = JSON.parse(cleaned) as unknown;
-  const root = recordValue(parsed);
-  const items = Array.isArray(root?.patches) ? root.patches : [];
-  const patches: TranscriptLearningPatch[] = [];
-  for (const item of items.slice(0, maxPatches)) {
-    const patch = recordValue(item);
-    const blockId = stringValue(patch?.blockId);
-    const find = typeof patch?.find === "string" ? patch.find : undefined;
-    const replace = typeof patch?.replace === "string" ? patch.replace : undefined;
-    const category = stringValue(patch?.category);
-    if (!blockId || find === undefined || replace === undefined) continue;
-    if (category !== "correction" && category !== "filler_removal" && category !== "punctuation") continue;
-    patches.push({
-      blockId,
-      find,
-      replace,
-      category,
-      reason: stringValue(patch?.reason),
-      confidence: typeof patch?.confidence === "number" ? Math.min(1, Math.max(0, patch.confidence)) : undefined,
-    });
-  }
-  return patches;
 }
 
 function applyTranscriptLearningPatches(
@@ -3982,13 +3894,17 @@ function applyTranscriptLearningPatches(
   const originalWords = transcriptLearningWords(originalText).length;
 
   for (const patch of patches) {
-    const rejection = validateTranscriptLearningPatch(patch, blockMap, rules);
-    if (rejection) {
-      rejected.push({ ...patch, rejectedReason: rejection.reason, safetyViolation: rejection.safetyViolation });
+    const block = blockMap.get(patch.blockId);
+    if (!block) {
+      rejected.push({ ...patch, rejectedReason: "block_not_found", safetyViolation: false });
       continue;
     }
-    const block = blockMap.get(patch.blockId) as { id: string; text: string };
-    block.text = block.text.replace(patch.find, patch.replace);
+    const result = applyTranscriptLearningPatch(block.text, patch, rules);
+    if ("reason" in result) {
+      rejected.push({ ...patch, rejectedReason: result.reason, safetyViolation: result.safetyViolation });
+      continue;
+    }
+    block.text = result.text;
     applied.push({ ...patch, applied: 1 });
   }
 
@@ -4021,57 +3937,6 @@ function applyTranscriptLearningPatches(
   return { blocks, applied, rejected, model, rulesThroughExampleId, originalWords, finalWords, removedWords, removalRatio };
 }
 
-function validateTranscriptLearningPatch(
-  patch: TranscriptLearningPatch,
-  blocks: Map<string, { id: string; text: string }>,
-  rules: TranscriptLearningRule[],
-) {
-  if (!patch.find || patch.find.length > 180 || patch.replace.length > 180) {
-    return { reason: "patch_size_invalid", safetyViolation: false };
-  }
-  if (/[\n\r<>*_`]/.test(patch.find) || /[\n\r<>*_`]/.test(patch.replace)) {
-    return { reason: "multiline_or_markup_not_allowed", safetyViolation: true };
-  }
-  const block = blocks.get(patch.blockId);
-  if (!block) return { reason: "block_not_found", safetyViolation: false };
-  if (exactSubstringOccurrences(block.text, patch.find) !== 1) {
-    return { reason: "find_must_occur_exactly_once", safetyViolation: false };
-  }
-
-  if (patch.category === "punctuation") {
-    return learningPatchPreservesWords(patch.find, patch.replace)
-      ? undefined
-      : { reason: "punctuation_patch_changed_words", safetyViolation: true };
-  }
-  if (patch.category === "filler_removal") {
-    return learningPatchIsAllowedFillerRemoval(patch.find, patch.replace)
-      ? undefined
-      : { reason: "filler_patch_removed_non_filler_words", safetyViolation: true };
-  }
-  const authorized = rules.some((rule) => rule.changeType === "correction" &&
-    learningRuleSurface(rule.find) === learningRuleSurface(patch.find) &&
-    learningRuleSurface(rule.replace) === learningRuleSurface(patch.replace));
-  return authorized
-    ? undefined
-    : { reason: "word_correction_not_learned_from_human_reference", safetyViolation: true };
-}
-
-function learningRuleSurface(value: string) {
-  return transcriptLearningWords(value).map((word) => word.normalized).join(" ");
-}
-
-function exactSubstringOccurrences(text: string, find: string) {
-  let count = 0;
-  let cursor = 0;
-  while (cursor <= text.length - find.length) {
-    const index = text.indexOf(find, cursor);
-    if (index < 0) break;
-    count += 1;
-    cursor = index + Math.max(find.length, 1);
-  }
-  return count;
-}
-
 async function ensureTranscriptLearningConfig(env: Env) {
   const defaultChampion = env.TRANSCRIPT_LEARNING_CHAMPION_MODEL || "google/gemini-2.5-flash-lite";
   await env.DB.prepare(
@@ -4088,9 +3953,10 @@ async function loadTranscriptLearningRules(env: Env, throughExampleId: number) {
   if (throughExampleId <= 0) return [];
   const result = await env.DB.prepare(
     `SELECT change_type, find_text, replace_text, COUNT(DISTINCT example_id) AS examples
-     FROM transcript_learning_changes
-     WHERE safe = 1 AND example_id <= ?
-       AND change_type IN ('correction', 'filler_removal', 'punctuation')
+     FROM transcript_learning_changes AS c
+     JOIN transcript_learning_examples AS e ON e.id = c.example_id
+     WHERE c.safe = 1 AND e.automatic_learning_eligible = 1 AND c.example_id <= ?
+       AND change_type IN ('correction', 'punctuation')
      GROUP BY change_type, find_text, replace_text
      ORDER BY examples DESC, MAX(example_id) DESC
      LIMIT ?`,
@@ -5669,7 +5535,7 @@ function transcriptInlineHtml(text: string, context?: InlineStyleContext) {
   }
 
   for (const title of context.trackTitles) {
-    html = quoteAllEscapedTrackTitleOccurrences(html, title);
+    html = quoteEscapedTrackTitle(html, htmlEscape(title));
   }
 
   return html;
@@ -5722,38 +5588,6 @@ function styleAllEscapedEntityOccurrences(html: string, entity: string, tag: "st
     if (isAlreadyWrapped(html, valueOffset, value.length, tag)) return match;
     return `${prefix}<${tag}>${value}</${tag}>`;
   });
-}
-
-function quoteAllEscapedTrackTitleOccurrences(html: string, entity: string) {
-  const escaped = htmlEscape(entity);
-  if (!escaped) return html;
-  return html.replace(entityPattern(escaped, "gi"), (match, prefix: string, value: string, offset: number) => {
-    const valueOffset = offset + prefix.length;
-    if (isAlreadyWrapped(html, valueOffset, value.length, "strong") || isAlreadyWrapped(html, valueOffset, value.length, "em")) return match;
-    if (isAlreadyQuotedHtmlText(html, valueOffset, value.length)) return match;
-    return `${prefix}"${value}"`;
-  });
-}
-
-function isAlreadyQuotedHtmlText(html: string, valueOffset: number, valueLength: number) {
-  const before = html.slice(Math.max(0, valueOffset - 8), valueOffset);
-  const after = html.slice(valueOffset + valueLength, valueOffset + valueLength + 8);
-  return /(?:^|[>\s])&quot;$|"$/.test(before) && /^(?:&quot;|")(?=$|[\s<,.!?;:])/.test(after);
-}
-
-function isAlreadyWrapped(html: string, valueOffset: number, valueLength: number, tag: "strong" | "em") {
-  const open = `<${tag}>`;
-  const close = `</${tag}>`;
-  return html.slice(valueOffset - open.length, valueOffset) === open &&
-    html.slice(valueOffset + valueLength, valueOffset + valueLength + close.length) === close;
-}
-
-function entityPattern(escapedEntity: string, flags = "") {
-  return new RegExp(`(^|[^A-Za-z0-9$])(${escapeRegExp(escapedEntity)})(?=$|[^A-Za-z0-9$])`, flags);
-}
-
-function escapeRegExp(value: string) {
-  return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 }
 
 function transcriptBlockAttributes(block: TranscriptBlock) {
@@ -5965,7 +5799,7 @@ async function publishToGhost(
   const postId = stringValue(created?.id);
   if (postId) {
     await recordGhostDraftReference(env, metadata.videoId, created);
-    await recordGhostAutomationWrite(env, metadata.videoId, created);
+    await recordGhostAutomationWrite(env, metadata.videoId, created, stringValue(post.html));
   }
   return {
     skipped: false,
@@ -6051,7 +5885,7 @@ async function updateExistingGhostPost(env: Env, videoId: string, postId: string
   const updatedPosts = Array.isArray(updatePayload.posts) ? updatePayload.posts : [];
   const updated = updatedPosts[0] as Record<string, unknown> | undefined;
   await recordGhostDraftReference(env, videoId, updated);
-  await recordGhostAutomationWrite(env, videoId, updated);
+  await recordGhostAutomationWrite(env, videoId, updated, stringValue(post.html));
   return {
     skipped: false,
     postId: stringValue(updated?.id) || postId,
@@ -6071,7 +5905,16 @@ async function recordGhostDraftReference(env: Env, videoId: string, post: Record
   ).bind(postId, stringValue(post?.url) ?? null, videoId).run();
 }
 
-async function recordGhostAutomationWrite(env: Env, videoId: string, post: Record<string, unknown> | undefined) {
+function deliveredTranscriptKey(videoId: string, postId: string, updatedAt: string) {
+  return `learning/${videoId}/deliveries/${postId}/${updatedAt}.html`;
+}
+
+async function recordGhostAutomationWrite(
+  env: Env,
+  videoId: string,
+  post: Record<string, unknown> | undefined,
+  submittedHtml?: string,
+) {
   const updatedAt = stringValue(post?.updated_at);
   if (!updatedAt) return;
   await env.DB.prepare(
@@ -6079,6 +5922,20 @@ async function recordGhostAutomationWrite(env: Env, videoId: string, post: Recor
      SET ghost_last_automation_updated_at = ?, updated_at = CURRENT_TIMESTAMP
      WHERE video_id = ? AND ghost_automation_handoff_at IS NULL`,
   ).bind(updatedAt, videoId).run();
+
+  const postId = stringValue(post?.id);
+  if (!postId || !submittedHtml || !transcriptLearningEnabled(env)) return;
+  // Only an acknowledged body write supplies submittedHtml. A lookup, conflict,
+  // or human handoff must never identify an edited draft as Scribe's delivery.
+  const returnedHtml = stringValue(post?.html);
+  try {
+    await env.ASSETS.put(deliveredTranscriptKey(videoId, postId, updatedAt), returnedHtml || submittedHtml, {
+      httpMetadata: { contentType: "text/html; charset=utf-8" },
+      customMetadata: { source: returnedHtml ? "ghost_response_html" : "submitted_ghost_html" },
+    });
+  } catch {
+    console.warn("Could not snapshot Scribe's Ghost delivery", videoId);
+  }
 }
 
 async function handoffGhostPostToHuman(env: Env, videoId: string, reason: string) {
@@ -6211,13 +6068,17 @@ async function buildMusicGlossary(metadata: VideoPayload, env: Env): Promise<Glo
   const [reviewArtist, inferredAlbum] = extractReviewTarget(metadata.title);
   const subjectTerms = extractTitleSubjectTerms(metadata.title);
   const inferredArtist = reviewArtist || subjectTerms[0];
-  const rawTerms = [inferredArtist, inferredAlbum, ...subjectTerms, metadata.title].filter(Boolean) as string[];
+  const roundup = roundupTrackCredits(metadata);
+  const creditedArtists = dedupeTerms([...(reviewArtist ? [reviewArtist] : []), ...roundup.map((entry) => entry.artist)]);
+  const rawTerms = [inferredArtist, inferredAlbum, ...creditedArtists, ...roundup.map((entry) => entry.track),
+    ...subjectTerms, metadata.title].filter(Boolean) as string[];
   const result: GlossaryResult = {
     terms: [],
     inferredArtist,
     inferredAlbum,
+    creditedArtists,
     musicbrainzReleases: [],
-    sources: metadata.title ? ["youtube_metadata"] : [],
+    sources: roundup.length ? ["youtube_metadata", "youtube_roundup_tracklist"] : metadata.title ? ["youtube_metadata"] : [],
   };
 
   if (inferredAlbum) {
@@ -6649,27 +6510,6 @@ function makeWhisperInitialPrompt(terms: string[], maxChars = 900) {
   return selected.length ? prefix + selected.join("; ") : "";
 }
 
-function buildCorrectionPrompt(metadata: VideoPayload, glossary: GlossaryResult, transcriptText: string) {
-  return `Video metadata:
-${JSON.stringify({
-    title: metadata.title,
-    channel: metadata.channelTitle,
-    video_id: metadata.videoId,
-    video_url: metadata.videoUrl,
-    inferred_artist: glossary.inferredArtist,
-    inferred_album: glossary.inferredAlbum,
-    description_excerpt: metadata.description?.slice(0, 4000),
-  }, null, 2)}
-
-Glossary:
-${glossary.terms.map((term) => `- ${term}`).join("\n")}
-
-Transcript to correct:
-<transcript>
-${transcriptText}
-</transcript>`;
-}
-
 function openRouterHeaders(env: Env) {
   const headers: Record<string, string> = {
     Authorization: `Bearer ${env.OPENROUTER_API_KEY}`,
@@ -7031,15 +6871,25 @@ async function captureTranscriptLearningExample(env: Env, videoId: string, ghost
   const [post, artifact] = await Promise.all([
     fetchGhostPostForTranscriptLearning(env, ghostPostId),
     env.DB.prepare(
-      "SELECT r2_key FROM artifacts WHERE video_id = ? AND kind = 'formatted_transcript'",
-    ).bind(videoId).first<{ r2_key: string }>(),
+      `SELECT v.ghost_last_automation_updated_at AS delivered_at, a.r2_key
+       FROM videos v LEFT JOIN artifacts a ON a.video_id = v.video_id AND a.kind = 'formatted_transcript'
+       WHERE v.video_id = ? AND v.ghost_post_id = ?`,
+    ).bind(videoId, ghostPostId).first<{ delivered_at: string | null; r2_key: string | null }>(),
   ]);
   if (stringValue(post.status) !== "published") return { captured: false, reason: "ghost_post_not_published" };
-  if (!artifact?.r2_key) return { captured: false, reason: "formatted_transcript_artifact_missing" };
-  const scribeObject = await env.ASSETS.get(artifact.r2_key);
-  if (!scribeObject) return { captured: false, reason: "formatted_transcript_r2_object_missing" };
-
-  const scribeText = (await scribeObject.text()).trim();
+  const deliveryKey = artifact?.delivered_at && deliveredTranscriptKey(videoId, ghostPostId, artifact.delivered_at);
+  const delivery = deliveryKey ? await env.ASSETS.get(deliveryKey) : null;
+  let scribeSourceKey = deliveryKey;
+  let scribeSource = delivery?.customMetadata?.source || "submitted_ghost_html";
+  let scribeText = delivery ? extractGhostTranscriptText(await delivery.text()) : "";
+  if (!scribeText) {
+    if (!artifact?.r2_key) return { captured: false, reason: "formatted_transcript_artifact_missing" };
+    const scribeObject = await env.ASSETS.get(artifact.r2_key);
+    if (!scribeObject) return { captured: false, reason: "formatted_transcript_r2_object_missing" };
+    scribeText = (await scribeObject.text()).trim();
+    scribeSourceKey = artifact.r2_key;
+    scribeSource = "formatted_text_fallback";
+  }
   const humanHtml = stringValue(post.html) || "";
   const humanText = extractGhostTranscriptText(humanHtml);
   const comparison = compareTranscriptVersions(scribeText, humanText);
@@ -7055,14 +6905,15 @@ async function captureTranscriptLearningExample(env: Env, videoId: string, ghost
     ghostPostId,
     ghostUpdatedAt: stringValue(post.updated_at),
     title: stringValue(post.title),
-    scribeSourceKey: artifact.r2_key,
+    scribeSourceKey,
+    scribeSource,
     comparison,
   }, null, 2);
 
   await Promise.all([
     env.ASSETS.put(scribeKey, scribeText + "\n", {
       httpMetadata: { contentType: "text/plain; charset=utf-8" },
-      customMetadata: { videoId, source: "scribe_publication_snapshot", pipelineVersion: TRANSCRIPT_LEARNING_PIPELINE_VERSION },
+      customMetadata: { videoId, source: scribeSource, pipelineVersion: TRANSCRIPT_LEARNING_PIPELINE_VERSION },
     }),
     env.ASSETS.put(humanHtmlKey, humanHtml, {
       httpMetadata: { contentType: "text/html; charset=utf-8" },
@@ -7275,21 +7126,28 @@ async function maybeQueueTranscriptLearningEvaluation(env: Env, force = false) {
   if (holdoutIds.length < interval) return { queued: false, reason: "holdout_incomplete", holdoutExamples: holdoutIds.length, interval };
   const runId = `learning-${Date.now()}-${crypto.randomUUID().slice(0, 8)}`;
   const challengerModel = env.TRANSCRIPT_LEARNING_CHALLENGER_MODEL || "google/gemini-2.5-pro";
-  await env.DB.prepare(
+  const holdout = JSON.stringify(holdoutIds);
+  // Publication sync and cron may schedule concurrently. Reserve at most one run.
+  const reserved = await env.DB.prepare(
     `INSERT INTO transcript_learning_runs(
        run_id, status, champion_model, challenger_model,
        champion_rules_through_example_id, challenger_rules_through_example_id,
        holdout_example_ids, case_count
-     ) VALUES (?, 'queued', ?, ?, ?, ?, ?, ?)`,
+     )
+     SELECT ?, 'queued', ?, ?, ?, ?, ?, ?
+     WHERE NOT EXISTS (SELECT 1 FROM transcript_learning_runs WHERE status IN ('queued', 'running'))
+       AND NOT EXISTS (
+         SELECT 1 FROM transcript_learning_runs
+         WHERE challenger_model = ? AND challenger_rules_through_example_id = ? AND holdout_example_ids = ?
+           AND (status = 'completed' OR (status = 'failed' AND ? = 0 AND completed_at > datetime('now', '-1 day')))
+       )
+     RETURNING run_id`,
   ).bind(
-    runId,
-    config.champion_model,
-    challengerModel,
-    config.champion_rules_through_example_id,
-    challengerRulesThrough,
-    JSON.stringify(holdoutIds),
-    holdoutIds.length,
-  ).run();
+    runId, config.champion_model, challengerModel, config.champion_rules_through_example_id,
+    challengerRulesThrough, holdout, holdoutIds.length,
+    challengerModel, challengerRulesThrough, holdout, force ? 1 : 0,
+  ).first<{ run_id: string }>();
+  if (!reserved) return { queued: false, reason: "evaluation_active_completed_or_cooling_down" };
 
   try {
     const [instance] = await env.TRANSCRIPT_LEARNING_WORKFLOW.createBatch([

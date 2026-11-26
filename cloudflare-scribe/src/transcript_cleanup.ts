@@ -65,6 +65,22 @@ export function repairRogueTranscriptCommas(text: string): TranscriptCommaRepair
     "$1 ",
     replacements,
   );
+  // Restrict the repair to a grammatical phrase. A dangling preposition
+  // ("the band I grew up with, the ...") can legitimately end a clause.
+  next = replaceCounted(
+    next,
+    "rogue_comma_inside_prepositional_phrase",
+    /\b(in terms of|(?:idea|length|version|iteration|handful|use|sound) of|(?:as opposed|when it comes|closer|speaks?|callback) to|(?:away|comes?|coming) from|in touch with),[ \t]+(?=(?:the|an?|my|your|his|her|their|our|those|these)\s+[\p{L}\p{N}])/giu,
+    "$1 ",
+    replacements,
+  );
+  next = replaceCounted(
+    next,
+    "rogue_comma_before_music_noun",
+    /\b(the|The|an?|An?),[ \t]+(?=(?:vocals?|lyrics?|guitars?|melod(?:y|ies)|chorus|albums?|records?|songs?|tracks?|production|instrumentals?|project|remix|band|songwriting|bassline)\b)/g,
+    "$1 ",
+    replacements,
+  );
   next = replaceRelativeWordCommas(next, replacements);
   next = replaceCounted(
     next,

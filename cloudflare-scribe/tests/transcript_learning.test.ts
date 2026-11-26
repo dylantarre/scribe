@@ -6,6 +6,7 @@ import {
   extractGhostTranscriptText,
   learningPatchIsAllowedFillerRemoval,
   learningPatchPreservesWords,
+  parseTranscriptLearningPatches,
 } from "../src/transcript_learning.ts";
 
 test("extracts the paid full transcript instead of the public edit", () => {
@@ -121,4 +122,14 @@ test("patch validators distinguish punctuation from filler deletion", () => {
   assert.equal(learningPatchPreservesWords("this is odd", "this is very odd"), false);
   assert.equal(learningPatchIsAllowedFillerRemoval("this is, you know, odd", "this is odd"), true);
   assert.equal(learningPatchIsAllowedFillerRemoval("this is very odd", "this is odd"), false);
+});
+
+test("distinguishes a genuine proofreader abstention from an unreadable response", () => {
+  const patch = { blockId: "0", category: "punctuation", find: "of, a", replace: "of a" };
+  assert.deepEqual(parseTranscriptLearningPatches('{"patches":[]}', 10), []);
+  assert.equal(parseTranscriptLearningPatches(JSON.stringify({ patches: [patch] }), 10)[0].find, "of, a");
+  for (const result of [{}, { edits: [patch] }, { patches: [{ ...patch, category: "rewrite" }] },
+    { patches: [{ ...patch, find: null }] }, { patches: [{ ...patch, blockId: 0 }] }]) {
+    assert.throws(() => parseTranscriptLearningPatches(JSON.stringify(result), 10));
+  }
 });

@@ -265,10 +265,59 @@ export function compareTranscriptVersions(
   };
 }
 
+const LEARNING_PATCH_WORD = /[\p{L}\p{N}\p{M}$]+(?:['‘’`][\p{L}\p{N}\p{M}$]+)*/gu;
+
 export function learningPatchPreservesWords(find: string, replace: string) {
-  const findWords = transcriptLearningWords(find).map((word) => word.normalized);
-  const replaceWords = transcriptLearningWords(replace).map((word) => word.normalized);
-  return findWords.length > 0 && arraysEqual(findWords, replaceWords);
+  const words = (text: string) => Array.from(text.normalize("NFC").matchAll(LEARNING_PATCH_WORD),
+    ([word]) => word.toLocaleLowerCase().replace(/[‘’`]/g, "'"));
+  const findWords = words(find);
+  return findWords.length > 0 && arraysEqual(findWords, words(replace));
+}
+
+// Check both edges together, including contractions, possessives and decomposed accents.
+function cutsTranscriptWord(text: string, start: number, end: number) {
+  for (const word of text.matchAll(LEARNING_PATCH_WORD)) {
+    const wordEnd = word.index + word[0].length;
+    if (word.index >= end) break;
+    if ((word.index < start && start < wordEnd) || (word.index < end && end < wordEnd)) return true;
+  }
+  return false;
+}
+
+export function applyTranscriptLearningPatch(
+  text: string,
+  patch: { find: string; replace: string; category: "punctuation" | "correction" | "filler_removal" },
+  rules: ReadonlyArray<{ changeType: string; find: string; replace: string }>,
+): { text: string } | { reason: string; safetyViolation: boolean } {
+  const { find, replace, category } = patch;
+  if (!find || find.length > 180 || replace.length > 180) {
+    return { reason: "patch_size_invalid", safetyViolation: false };
+  }
+  if (/[\n\r<>*_`]/.test(find) || /[\n\r<>*_`]/.test(replace)) {
+    return { reason: "multiline_or_markup_not_allowed", safetyViolation: true };
+  }
+  const start = text.indexOf(find);
+  if (start < 0 || text.indexOf(find, start + 1) >= 0) {
+    return { reason: "find_must_occur_exactly_once", safetyViolation: false };
+  }
+  // Historical benchmark text doesn't distinguish a host paragraph from lyrics or a quote.
+  // Only the source-aware deterministic cleanup can delete fillers in a delivered transcript.
+  if (category === "filler_removal") {
+    return { reason: "filler_removal_reserved_for_deterministic_cleanup", safetyViolation: true };
+  }
+  const end = start + find.length;
+  const candidate = text.slice(0, start) + replace + text.slice(end);
+  if (cutsTranscriptWord(text, start, end) || cutsTranscriptWord(candidate, start, start + replace.length)) {
+    return { reason: "patch_splits_or_joins_word_at_boundary", safetyViolation: true };
+  }
+  if (category === "punctuation" && !learningPatchPreservesWords(find, replace)) {
+    return { reason: "punctuation_patch_changed_words", safetyViolation: true };
+  }
+  if (category === "correction" && !rules.some((rule) =>
+    rule.changeType === "correction" && rule.find === find && rule.replace === replace)) {
+    return { reason: "word_correction_not_learned_from_human_reference", safetyViolation: true };
+  }
+  return { text: candidate };
 }
 
 export function learningPatchIsAllowedFillerRemoval(find: string, replace: string) {
@@ -455,4 +504,38 @@ function decodeHtmlEntities(value: string) {
 
 function arraysEqual(left: string[], right: string[]) {
   return left.length === right.length && left.every((value, index) => value === right[index]);
+}
+
+export interface TranscriptLearningPatch {
+  blockId: string;
+  find: string;
+  replace: string;
+  category: "correction" | "filler_removal" | "punctuation";
+  reason?: string;
+  confidence?: number;
+}
+
+export function parseTranscriptLearningPatches(value: string, maxPatches: number): TranscriptLearningPatch[] {
+  const cleaned = value.trim().replace(/^```(?:json)?\s*/i, "").replace(/\s*```$/i, "");
+  const result = JSON.parse(cleaned);
+  if (!Array.isArray(result?.patches)) throw new Error("Proofreader response is missing the patches array");
+  const patches: TranscriptLearningPatch[] = [];
+  for (const item of result.patches) {
+    if (!item || typeof item.blockId !== "string" || !item.blockId.trim() ||
+        typeof item.find !== "string" || !item.find || typeof item.replace !== "string" ||
+        !["correction", "filler_removal", "punctuation"].includes(item.category)) {
+      throw new Error("Proofreader returned a malformed patch");
+    }
+    if (patches.length < maxPatches) {
+      patches.push({
+        blockId: item.blockId,
+        category: item.category,
+        find: item.find,
+        replace: item.replace,
+        reason: typeof item.reason === "string" ? item.reason : undefined,
+        confidence: typeof item.confidence === "number" ? Math.min(1, Math.max(0, item.confidence)) : undefined,
+      });
+    }
+  }
+  return patches;
 }
