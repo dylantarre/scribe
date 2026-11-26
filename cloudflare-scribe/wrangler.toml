@@ -1,0 +1,141 @@
+name = "scribe-automation"
+main = "src/index.ts"
+compatibility_date = "2026-07-06"
+compatibility_flags = ["nodejs_compat"]
+workers_dev = true
+
+[vars]
+CHANNELS = "@fantano,@theneedledrop"
+GHOST_URL = "https://theneedledrop.com"
+GHOST_POST_STATUS = "draft"
+GHOST_POST_TAGS = ""
+GHOST_CUSTOM_TEMPLATE = "custom-video-post"
+GHOST_TRANSCRIPT_QUEUE_TAG = ""
+GHOST_TRANSCRIPT_CLAIMED_TAG = "#transcription-claimed"
+DISCORD_APPLICATION_ID = "1527401922632351924"
+DISCORD_PUBLIC_KEY = "3a17cbb776d19298e1214ba5238d569d1916dd8dc87769a8ae94e86050e8859f"
+# #🗣️-tnd-transcribe. The bot token remains a Worker secret.
+DISCORD_TRANSCRIPT_CHANNEL_ID = "1538960288991281292"
+# #👉-tnd-assign. Weekly release highlights are announced here every Wednesday at 9am Pacific.
+DISCORD_RELEASE_HIGHLIGHTS_CHANNEL_ID = "1357833656344772884"
+DISCORD_CLAIM_EMOJI_NAME = "fantano"
+DISCORD_CLAIM_EMOJI_ID = "1263931040133677147"
+DISCORD_EDITOR_USER_ID = "665252026036518912"
+GHOST_RELEASE_HIGHLIGHTS_EDITOR_EMAIL = "jeremyjfisette@gmail.com"
+GHOST_RELEASE_HIGHLIGHTS_FEATURE_IMAGE = "https://theneedledrop.com/content/images/2026/07/NEW-This-Week---s-Releases-2.jpg"
+MUSICBRAINZ_USER_AGENT = "scribe-automation/0.1 (https://github.com/dylantarre/scribe)"
+OPENROUTER_APP_NAME = "Scribe transcript correction"
+OPENROUTER_SITE_URL = "https://theneedledrop.com"
+OPENROUTER_REQUEST_TIMEOUT_MS = "120000"
+TRANSCRIPT_CORRECTION_MODEL = "google/gemini-2.5-flash-lite"
+TRANSCRIPT_CORRECTION_MAX_WORDS = "4500"
+ENABLE_TRANSCRIPT_PUNCTUATION = "1"
+TRANSCRIPT_PUNCTUATION_MODEL = "google/gemini-2.5-flash-lite"
+TRANSCRIPT_PUNCTUATION_MAX_WORDS = "5000"
+TRANSCRIPT_PUNCTUATION_MAX_OUTPUT_TOKENS = "12000"
+TRANSCRIPT_PUNCTUATION_ATTEMPTS = "2"
+TRANSCRIPT_FORMATTING_MODEL = "google/gemini-2.5-flash-lite"
+TRANSCRIPT_EDITORIAL_MODEL = "google/gemini-2.5-flash"
+ENABLE_TRANSCRIPT_EDITORIAL_CLASSIFICATION = "1"
+ENABLE_LIVESTREAM_EDITORIAL_SPLIT = "0"
+EDITORIAL_PUBLIC_MIN_WORDS = "250"
+EDITORIAL_HIDDEN_MIN_WORDS = "250"
+EDITORIAL_CHAT_MIN_WORDS = "20"
+EDITORIAL_PUBLIC_MIN_BLOCKS = "3"
+EDITORIAL_PUBLIC_MIN_RATIO = "0.35"
+EDITORIAL_PUBLIC_MAX_RATIO = "0.90"
+AUDIO_SEGMENTATION_MODEL = "google/gemini-2.5-flash"
+AUDIO_SEGMENTATION_MAX_BYTES = "15728640"
+AUDIO_SEGMENTATION_CHUNK_BYTES = "10485760"
+AUDIO_SEGMENTATION_MAX_VTT_CHARS = "12000"
+AUDIO_SEGMENTATION_CONCURRENCY = "5"
+AUDIO_SEGMENTATION_SEGMENT_ATTEMPTS = "1"
+AUDIO_SEGMENTATION_SEGMENT_TIMEOUT_MS = "45000"
+ENABLE_TRANSCRIPT_FILLER_CLEANUP = "1"
+TRANSCRIPT_FILLER_CLEANUP_MAX_REMOVAL_RATIO = "0.12"
+ENABLE_TRANSCRIPT_LEARNING = "1"
+# Capture every newly published transcript. Evaluate each new five-article holdout after ten eligible examples exist.
+TRANSCRIPT_LEARNING_EVALUATION_INTERVAL = "5"
+TRANSCRIPT_LEARNING_MIN_EXAMPLES = "10"
+TRANSCRIPT_LEARNING_CHAMPION_MODEL = "google/gemini-2.5-flash-lite"
+TRANSCRIPT_LEARNING_CHALLENGER_MODEL = "google/gemini-2.5-pro"
+TRANSCRIPT_LEARNING_AUTO_PROMOTE = "1"
+TRANSCRIPT_LEARNING_MIN_IMPROVEMENT = "0.01"
+TRANSCRIPT_LEARNING_MIN_WIN_RATE = "0.60"
+TRANSCRIPT_LEARNING_MAX_CASE_REGRESSION = "0.01"
+TRANSCRIPT_LEARNING_MAX_RULES = "80"
+TRANSCRIPT_LEARNING_MAX_PATCHES = "60"
+TRANSCRIPT_LEARNING_MAX_WORDS = "5000"
+# This pass is additional to deterministic cleanup and therefore has a deliberately tighter ceiling.
+TRANSCRIPT_LEARNING_MAX_REMOVAL_RATIO = "0.03"
+WHISPER_MODEL = "@cf/openai/whisper-large-v3-turbo"
+REUSE_EXISTING_TRANSCRIPTS = "1"
+AUDIO_EXTRACTION_TIMEOUT_MS = "1680000"
+AUDIO_EXTRACT_SEGMENT_THRESHOLD_SECONDS = "480"
+AUDIO_EXTRACT_SEGMENT_SECONDS = "60"
+AUDIO_EXTRACT_SEGMENT_TIMEOUT_MS = "480000"
+AUDIO_EXTRACT_SEGMENT_FALLBACK = "0"
+TRANSIENT_FAILURE_RETRY_MINUTES = "20"
+TRANSIENT_FAILURE_RETRY_LIMIT = "2"
+TRANSIENT_FAILURE_RETRY_MAX_ATTEMPTS = "12"
+YOUTUBE_AUTH_RETRY_MAX_ATTEMPTS = "3"
+STYLE_VALIDATION_RETRY_MAX_ATTEMPTS = "1"
+WORKFLOW_ACTIVE_LIMIT = "2"
+MEDIA_EXTRACTOR_INSTANCE_VERSION = "archive-v3"
+THUMBNAIL_WIDTH = "1920"
+THUMBNAIL_HEIGHT = "1080"
+THUMBNAIL_UPSCALE = "interpolate"
+REQUIRE_GHOST_FOR_AUTOMATION = "1"
+# Disabled until Meta and X user credentials are installed as Worker secrets.
+INSTAGRAM_X_BRIDGE_ENABLED = "0"
+INSTAGRAM_X_BRIDGE_BACKFILL = "0"
+X_LONG_FORM_ENABLED = "0"
+# Set this to the connected Instagram Business Account ID before enabling.
+INSTAGRAM_BUSINESS_ACCOUNT_ID = ""
+PUBLIC_BASE_URL = "https://scribe-automation.dylan-fef.workers.dev"
+
+[ai]
+binding = "AI"
+
+[[d1_databases]]
+binding = "DB"
+database_name = "scribe-automation"
+database_id = "3b1d79fa-0294-4edd-8d1d-4a26c6e2d1ec"
+
+[[r2_buckets]]
+binding = "ASSETS"
+bucket_name = "scribe-assets"
+
+[[workflows]]
+name = "scribe-automation-workflow"
+binding = "SCRIBE_WORKFLOW"
+class_name = "ScribeWorkflow"
+
+[[workflows]]
+name = "scribe-transcript-learning-workflow"
+binding = "TRANSCRIPT_LEARNING_WORKFLOW"
+class_name = "TranscriptLearningWorkflow"
+
+[triggers]
+crons = ["*/2 * * * *"]
+
+[[containers]]
+class_name = "MediaExtractorContainer"
+image = "./container/Dockerfile"
+max_instances = 10
+
+[[durable_objects.bindings]]
+name = "MEDIA_EXTRACTOR"
+class_name = "MediaExtractorContainer"
+
+[[durable_objects.bindings]]
+name = "DISCORD_GATEWAY"
+class_name = "DiscordGateway"
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["MediaExtractorContainer"]
+
+[[migrations]]
+tag = "v2"
+new_sqlite_classes = ["DiscordGateway"]
