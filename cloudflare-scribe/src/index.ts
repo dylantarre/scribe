@@ -1,3 +1,8 @@
+import { applyContextualEntityCorrections } from "./transcript_entity_matcher";
+import { verifyTranscriptCatalogPairs } from "./transcript_catalog_pairs";
+import { applyCatalogPatchProposals } from "./transcript_catalog_patches";
+import { browseArtistReleaseGroups, musicBrainzGet, MusicBrainzError } from "./musicbrainz_client";
+import { applyPairedCatalogAbbreviations, catalogKey, creditedArtistId, matchingCatalogRelease, metadataReferences, releaseReferences, retrospectiveArtist, reviewTrackHints, uniqueMusicReferences, type MusicReference } from "./transcript_music_catalog";
 import { editorVerifiedArtistPatches, roundupTrackCredits } from "./transcript_artist_credits";
 import { Buffer } from "node:buffer";
 import { Container, getContainer } from "@cloudflare/containers";
@@ -221,6 +226,8 @@ interface GlossaryResult {
   inferredArtist?: string;
   inferredAlbum?: string;
   creditedArtists?: string[];
+  references?: MusicReference[];
+  trackHints?: string[];
   musicbrainzReleases: Array<Record<string, unknown>>;
   sources: string[];
 }
@@ -1752,7 +1759,12 @@ async function transcribeAudio(env: Env, videoId: string, audio: AudioArtifactRe
     }
   }
 
-  const prompt = makeWhisperInitialPrompt(glossary.terms);
+  const hintTitles = (glossary.trackHints || []).map(hint => (glossary.references || [])
+    .find(ref => ref.kind === "track" && catalogKey(ref.name) === catalogKey(hint))?.name || hint);
+  const prompt = makeWhisperInitialPrompt([
+    ...(glossary.creditedArtists || []).slice(0, 1), ...(glossary.inferredAlbum ? [glossary.inferredAlbum] : []),
+    ...hintTitles, ...glossary.terms,
+  ]);
   const texts: string[] = [];
   const vtts: string[] = [];
 
@@ -1850,37 +1862,45 @@ async function correctTranscriptIfEnabled(
   const wordCount = transcriptWords(transcriptText).length;
   const maxCorrectionWords = Number(env.TRANSCRIPT_CORRECTION_MAX_WORDS || "") || 4500;
   const overLimit = wordCount > maxCorrectionWords;
-  const credited = editorVerifiedArtistPatches(transcriptText, glossary.creditedArtists || []);
+  const references = glossary.references || [];
   let modelPatches: EntityCorrectionPatch[] = [];
+  let pairs: unknown = [];
   let modelFailed = false;
   if (!overLimit) {
     try {
-      modelPatches = await requestEntityCorrectionPatches(env, metadata, transcriptText, glossary, patchModel);
+      const response = await requestEntityCorrectionPatches(env, metadata, transcriptText, glossary, patchModel);
+      modelPatches = response.patches;
+      pairs = response.pairs;
     } catch (error) {
       modelFailed = true;
       console.warn("OpenRouter entity patch correction failed; retaining verified local corrections", error);
     }
   }
 
-  const patches = overLimit || modelFailed
-    ? credited
-    : [...credited, ...deterministicEntityCorrectionPatches(transcriptText, glossary), ...modelPatches];
-  const result = applyEntityCorrectionPatches(transcriptText, patches, glossary);
+  const discovered = await verifyTranscriptCatalogPairs(transcriptText, pairs, env);
+  const abbreviated = applyPairedCatalogAbbreviations(discovered.text, glossary.inferredArtist, references);
+  const catalog = applyCatalogPatchProposals(abbreviated.text, modelPatches, references);
+  const contextual = applyContextualEntityCorrections(catalog.text, references);
+  const credited = editorVerifiedArtistPatches(contextual.text, glossary.creditedArtists || []);
+  const scoped = [...discovered.applied, ...abbreviated.applied, ...catalog.applied, ...contextual.applied];
+  const scopedProposals = new Set(scoped.map(edit => edit.find.trim().toLowerCase() + "\n" + edit.replace.toLowerCase()));
+  const patches = overLimit || modelFailed ? credited : [
+    ...credited, ...deterministicEntityCorrectionPatches(contextual.text, glossary),
+    ...modelPatches.filter(patch => !scopedProposals.has(patch.find.toLowerCase() + "\n" + patch.replace.toLowerCase())),
+  ];
+  const result = applyEntityCorrectionPatches(contextual.text, patches, glossary);
   const modelStatus = overLimit ? "skipped_long_transcript" : modelFailed ? "error" : "completed";
-  let source = "openrouter_patch_noop";
-  if (result.applied.length) {
-    source = result.applied.every((patch) => patch.source === "editor_verified_artist")
-      ? "editor_verified_artist" : "openrouter_patch";
-  } else if (overLimit) {
-    source = "openrouter_patch_skipped_long_transcript";
-  } else if (modelFailed) {
-    source = "openrouter_patch_error_fallback";
-  }
-  await storeCorrectionPatchAudit(env, metadata.videoId, result, patchModel, source, modelStatus,
-    overLimit ? { wordCount, maxCorrectionWords } : {});
-  const key = await storeCorrectedTranscript(env, metadata.videoId, result.text, patchModel, source);
+  const source = scoped.length ? "catalog_verified_corrections" : result.applied.length
+    ? (result.applied.every(patch => patch.source === "editor_verified_artist") ? "editor_verified_artist" : "openrouter_patch")
+    : overLimit ? "openrouter_patch_skipped_long_transcript" : modelFailed ? "openrouter_patch_error_fallback" : "openrouter_patch_noop";
+  await storeCorrectionPatchAudit(env, metadata.videoId, result, patchModel, source, modelStatus, {
+    ...(overLimit ? { wordCount, maxCorrectionWords } : {}),
+    catalog: { sources: glossary.sources, referenceCount: references.length, discovered: discovered.applied, abbreviations: abbreviated.applied,
+      unresolved: discovered.unresolved, proposed: catalog.applied, contextual: contextual.applied },
+  });
+  const key = await storeCorrectedTranscript(env, metadata.videoId, result.text, patchModel, source, transcriptText);
   return {
-    key, text: result.text, skipped: false, patchApplied: result.applied.length > 0,
+    key, text: result.text, skipped: false, patchApplied: scoped.length + result.applied.length > 0,
     patchSkipped: overLimit, patchErrorFallback: modelFailed,
   };
 }
@@ -1920,7 +1940,8 @@ Never add title quotes, italic markers, bold markers, Markdown, or HTML. Present
   if (!response.ok) throw new Error(`OpenRouter entity patch correction failed: ${response.status} ${await response.text()}`);
 
   const payload = await response.json<Record<string, unknown>>();
-  return parseEntityCorrectionPatches(extractOpenRouterText(payload));
+  const parsed = JSON.parse(extractOpenRouterText(payload).trim().replace(/^```(?:json)?\s*/i, "").replace(/\s*```$/i, "")) as unknown;
+  return { patches: parseEntityCorrectionPatches(parsed), pairs: recordValue(parsed)?.pairs };
 }
 
 async function loadExistingCorrectedTranscript(env: Env, videoId: string, transcriptText: string) {
@@ -1930,7 +1951,8 @@ async function loadExistingCorrectedTranscript(env: Env, videoId: string, transc
   if (!existing) return undefined;
   const text = await existing.text();
   if (!text.trim()) return undefined;
-  if (!correctionPreservesTranscriptShape(text, transcriptText)) return undefined;
+  const sourceHash = existing.customMetadata?.sourceSha256;
+  if (sourceHash ? sourceHash !== await transcriptDigest(transcriptText) : !correctionPreservesTranscriptShape(text, transcriptText)) return undefined;
   await upsertArtifact(env, videoId, "corrected_transcript", key, text.length, "text/plain; charset=utf-8");
   return { key, text, skipped: false, reused: true };
 }
@@ -2188,7 +2210,7 @@ function buildEntityPatchPrompt(metadata: VideoPayload, glossary: GlossaryResult
   return `Return entity correction patches for this transcript.
 
 Rules:
-- Return JSON in this shape only: {"patches":[{"find":"exact text from transcript","replace":"corrected text","occurrences":"first|all","reason":"short audit note","confidence":0.0}]}
+- Return JSON in this shape only: {"patches":[{"find":"exact text from transcript","replace":"corrected text","occurrences":"first|all","reason":"short audit note","confidence":0.0}],"pairs":[{"kind":"track|release","artist":"candidate canonical artist","title":"candidate canonical title","heardArtist":"exact spoken artist","heardTitle":"exact spoken title"}]}
 - "find" must be an exact contiguous substring from the transcript. Keep it as short as possible.
 - "replace" must preserve the same spoken words except for entity spelling, capitalization, or official stylization.
 - Follow The Needle Drop transcript correction rules (${STYLE_GUIDE_VERSION}):
@@ -2196,6 +2218,7 @@ ${styleGuideBullets(TRANSCRIPT_ENTITY_CORRECTION_RULES)}
 - Use "occurrences":"first" unless every identical occurrence is the same entity/title.
 - Do not patch ordinary grammar, filler words, profanity, jokes, sentence wording, numbers, or paragraphing.
 - Do not include title quotes, italics, bold, Markdown, HTML, speaker labels, timestamps, headings, bullets, explanations outside JSON, or patches longer than one short phrase.
+- For up to three unfamiliar artist and work pairs explicitly linked in one phrase of the transcript, you may propose a catalog search in "pairs". Copy the two heard spans verbatim, give your best proposed artist and work spellings, and use kind "track" or "release". Use [] if no pair qualifies. These suggestions require independent verification.
 - Prefer no patch over a risky patch.
 
 Video metadata:
@@ -2209,6 +2232,12 @@ ${JSON.stringify({
     description_excerpt: metadata.description?.slice(0, 3000),
   }, null, 2)}
 
+Reviewed artist's other catalog releases (use only for a work actually named):
+${(glossary.references || []).filter(ref => ref.origin === "musicbrainz_catalog").map(ref => ref.name).join(" | ")}
+
+Video description track hints (capitalization can be promotional):
+${(glossary.trackHints || []).join(" | ")}
+
 Glossary terms:
 ${glossary.terms.map((term) => `- ${term}`).join("\n")}
 
@@ -2218,12 +2247,7 @@ ${transcriptText}
 </transcript>`;
 }
 
-function parseEntityCorrectionPatches(text: string): EntityCorrectionPatch[] {
-  const cleaned = text
-    .trim()
-    .replace(/^```(?:json)?\s*/i, "")
-    .replace(/\s*```$/i, "");
-  const parsed = JSON.parse(cleaned) as unknown;
+function parseEntityCorrectionPatches(parsed: unknown): EntityCorrectionPatch[] {
   const record = recordValue(parsed);
   const rawPatches = Array.isArray(parsed)
     ? parsed
@@ -2391,9 +2415,13 @@ function isAllowedQuotedEntityPatch(patch: EntityCorrectionPatch, glossary: Glos
   return patchReplacementMatchesKnownTerm(patch.replace, glossary);
 }
 
+function isReviewedTrack(glossary: GlossaryResult) {
+  return glossary.references?.some(ref => ref.origin === "video_review" && ref.kind === "track" && ref.name === glossary.inferredAlbum);
+}
+
 function knownAlbumStyleTerms(glossary: GlossaryResult) {
   return dedupeTerms([
-    glossary.inferredAlbum,
+    isReviewedTrack(glossary) ? undefined : glossary.inferredAlbum,
     ...glossary.musicbrainzReleases.map((release) => stringValue(release.title)),
   ].filter(Boolean) as string[], 40);
 }
@@ -2417,7 +2445,10 @@ function patchReplacementMatchesKnownTrackTitle(replace: string, glossary: Gloss
 }
 
 function knownTrackTitleTerms(glossary: GlossaryResult) {
-  return dedupeTerms(glossary.musicbrainzReleases.flatMap((release) => arrayOfStrings(release.tracks)), 300);
+  return dedupeTerms([
+    ...(isReviewedTrack(glossary) && glossary.inferredAlbum ? [glossary.inferredAlbum] : []),
+    ...glossary.musicbrainzReleases.flatMap((release) => arrayOfStrings(release.tracks)),
+  ], 300);
 }
 
 function isKnownEntityTokenStylizationPatch(patch: EntityCorrectionPatch, glossary: GlossaryResult) {
@@ -2567,7 +2598,7 @@ async function storeCorrectionPatchAudit(
   model: string,
   source: string,
   modelStatus: string,
-  details: { wordCount?: number; maxCorrectionWords?: number },
+  details: Record<string, unknown>,
 ) {
   const key = `transcripts/${videoId}.corrections.json`;
   const body = JSON.stringify({ source, model, modelStatus, ...details, applied: result.applied, rejected: result.rejected }, null, 2);
@@ -2579,11 +2610,15 @@ async function storeCorrectionPatchAudit(
   return key;
 }
 
-async function storeCorrectedTranscript(env: Env, videoId: string, text: string, model: string, source: string) {
+async function transcriptDigest(text: string) {
+  return Buffer.from(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(text))).toString("hex");
+}
+
+async function storeCorrectedTranscript(env: Env, videoId: string, text: string, model: string, source: string, original: string) {
   const key = `transcripts/${videoId}.corrected.txt`;
   await env.ASSETS.put(key, text, {
     httpMetadata: { contentType: "text/plain; charset=utf-8" },
-    customMetadata: { videoId, model, source },
+    customMetadata: { videoId, model, source, sourceSha256: await transcriptDigest(original) },
   });
   await upsertArtifact(env, videoId, "corrected_transcript", key, text.length, "text/plain; charset=utf-8");
   return key;
@@ -5543,14 +5578,10 @@ function transcriptInlineHtml(text: string, context?: InlineStyleContext) {
 
 function makeInlineStyleContext(glossary?: GlossaryResult): InlineStyleContext | undefined {
   if (!glossary) return undefined;
-  const releaseTitles = glossary.musicbrainzReleases
-    .map((release) => stringValue(release.title))
-    .filter(Boolean) as string[];
-  const albumTitles = inlineAlbumStyleTerms([glossary.inferredAlbum, ...releaseTitles].filter(Boolean) as string[]);
+  const albumTitles = inlineAlbumStyleTerms(knownAlbumStyleTerms(glossary));
   const albumTitleKeys = new Set(albumTitles.map((title) => normalizeEntityPatchTerm(title)));
-  const trackTitles = dedupeTerms(glossary.musicbrainzReleases
-    .flatMap((release) => arrayOfStrings(release.tracks))
-    .filter((title) => title.length > 1 && !albumTitleKeys.has(normalizeEntityPatchTerm(title))), 200);
+  const trackTitles = knownTrackTitleTerms(glossary)
+    .filter((title) => title.length > 1 && !albumTitleKeys.has(normalizeEntityPatchTerm(title))).slice(0, 200);
   const mainArtist = glossary.inferredArtist;
   if (!mainArtist && !albumTitles.length && !trackTitles.length) return undefined;
   return { mainArtist, mainArtistBolded: false, albumTitles, trackTitles };
@@ -6067,44 +6098,73 @@ function truncateExcerpt(text: string, maxLength: number) {
 async function buildMusicGlossary(metadata: VideoPayload, env: Env): Promise<GlossaryResult> {
   const [reviewArtist, inferredAlbum] = extractReviewTarget(metadata.title);
   const subjectTerms = extractTitleSubjectTerms(metadata.title);
-  const inferredArtist = reviewArtist || subjectTerms[0];
+  const subject = reviewArtist || retrospectiveArtist(metadata.title || "");
+  const inferredArtist = subject || subjectTerms[0];
   const roundup = roundupTrackCredits(metadata);
-  const creditedArtists = dedupeTerms([...(reviewArtist ? [reviewArtist] : []), ...roundup.map((entry) => entry.artist)]);
-  const rawTerms = [inferredArtist, inferredAlbum, ...creditedArtists, ...roundup.map((entry) => entry.track),
+  const references = metadataReferences(metadata.title || "", subject, inferredAlbum, roundup);
+  const creditedArtists = dedupeTerms(references.filter((ref) => ref.kind === "artist").map((ref) => ref.name));
+  const trackHints = reviewArtist && inferredAlbum ? reviewTrackHints(metadata.description || "") : [];
+  const rawTerms = [inferredArtist, inferredAlbum, ...references.map((ref) => ref.name),
     ...subjectTerms, metadata.title].filter(Boolean) as string[];
   const result: GlossaryResult = {
-    terms: [],
-    inferredArtist,
-    inferredAlbum,
-    creditedArtists,
+    terms: [], inferredArtist, inferredAlbum, creditedArtists, references, trackHints,
     musicbrainzReleases: [],
-    sources: roundup.length ? ["youtube_metadata", "youtube_roundup_tracklist"] : metadata.title ? ["youtube_metadata"] : [],
+    sources: metadata.title ? ["youtube_metadata"] : [],
   };
-
-  if (inferredAlbum) {
+  if (roundup.length) result.sources.push("youtube_roundup_tracklist");
+  if (trackHints.length) result.sources.push("youtube_review_tracklist");
+  if (subject) {
     try {
-      const releases = await searchMusicBrainzReleases(inferredArtist, inferredAlbum, env);
-      for (const release of releases.slice(0, 2)) {
-        const id = stringValue(release.id);
-        if (!id) continue;
-        const details = await musicBrainzGet(`release/${id}`, { inc: "recordings+artist-credits+labels", fmt: "json" }, env);
-        result.musicbrainzReleases.push({
-          id: details.id,
-          title: details.title,
-          date: details.date,
-          score: release.score,
-          tracks: trackTitlesFromMusicBrainzRelease(details),
-        });
-        rawTerms.push(...termsFromMusicBrainzRelease(details));
+      let artistId: string | undefined;
+      if (inferredAlbum && references.some((ref) => ref.kind === "release")) {
+        const releases = await searchMusicBrainzReleases(subject, inferredAlbum, env);
+        const release = matchingCatalogRelease(releases, subject, inferredAlbum);
+        if (release) {
+          artistId = creditedArtistId(release["artist-credit"], subject);
+          await addCatalogRelease(result, release, subject, env);
+        } else {
+          result.sources.push("musicbrainz_no_matching_release");
+        }
       }
-      if (releases.length) result.sources.push("musicbrainz");
+      if (!artistId) {
+        const hits = await musicBrainzGet("artist", { query: `artist:"${escapeLucene(subject)}"`, limit: "10" }, env);
+        const exact = arrayOfRecords(hits.artists).filter((item) => typeof item.name === "string"
+          && catalogKey(item.name) === catalogKey(subject) && typeof item.id === "string");
+        if (exact.length === 1) artistId = stringValue(exact[0].id);
+      }
+      if (artistId) {
+        const groups = await browseArtistReleaseGroups(artistId, env);
+        for (const group of groups) references.push({ kind: "release", name: group.title, artist: subject, origin: "musicbrainz_catalog" });
+        if (groups.length) result.sources.push("musicbrainz_artist_release_groups");
+      }
     } catch (error) {
-      result.sources.push(`musicbrainz_error:${error instanceof Error ? error.name : "Error"}`);
+      result.sources.push(catalogFailure("musicbrainz", error));
     }
   }
-
-  result.terms = dedupeTerms(rawTerms);
+  result.references = uniqueMusicReferences(references);
+  result.terms = dedupeTerms([...rawTerms, ...result.terms]);
   return result;
+}
+
+function catalogFailure(stage: string, error: unknown) {
+  const code = error instanceof MusicBrainzError ? error.code : error instanceof Error ? error.name : "Error";
+  return `${stage}_error:${code}`;
+}
+
+async function addCatalogRelease(glossary: GlossaryResult, release: Record<string, unknown>, artist: string, env: Env) {
+  const id = stringValue(release.id);
+  const artistId = creditedArtistId(release["artist-credit"], artist);
+  if (!id || !artistId || glossary.musicbrainzReleases.some((known) => known.id === id)) return false;
+  const details = await musicBrainzGet(`release/${id}`, { inc: "recordings+artist-credits+labels" }, env);
+  if (details.id !== id || typeof details.title !== "string" || catalogKey(details.title) !== catalogKey(String(release.title))
+    || creditedArtistId(details["artist-credit"], artist) !== artistId) return false;
+  glossary.musicbrainzReleases.push({
+    id, title: details.title, date: details.date, score: release.score, tracks: trackTitlesFromMusicBrainzRelease(details),
+  });
+  glossary.references?.push(...releaseReferences(details, artist));
+  glossary.terms.push(...termsFromMusicBrainzRelease(details));
+  glossary.sources.push("musicbrainz");
+  return true;
 }
 
 async function enrichGlossaryFromTranscriptMentions(
@@ -6114,48 +6174,25 @@ async function enrichGlossaryFromTranscriptMentions(
   transcriptText: string,
 ): Promise<GlossaryResult> {
   if (env.TRANSCRIPT_MENTIONED_RELEASE_LOOKUP === "0") return glossary;
-
   const candidates = extractMentionedReleaseCandidates(transcriptText);
   if (!candidates.length) return glossary;
-
   const next: GlossaryResult = {
-    ...glossary,
-    terms: [...glossary.terms],
-    musicbrainzReleases: [...glossary.musicbrainzReleases],
-    sources: [...glossary.sources],
+    ...glossary, terms: [...glossary.terms], references: [...(glossary.references || [])],
+    musicbrainzReleases: [...glossary.musicbrainzReleases], sources: [...glossary.sources],
   };
-  const knownReleaseKeys = new Set(next.musicbrainzReleases.map((release) => normalizeEntityPatchTerm(stringValue(release.title) || "")));
-  let added = 0;
-
-  for (const candidate of candidates.slice(0, 16)) {
+  for (const candidate of candidates.slice(0, 5)) {
     try {
       const releases = await searchMusicBrainzReleases(candidate.artist, candidate.release, env);
-      const release = releases.find((item) => isLikelyMentionedReleaseMatch(item, candidate));
-      const id = stringValue(release?.id);
-      const title = stringValue(release?.title);
-      if (!id || !title) continue;
-
-      const releaseKey = normalizeEntityPatchTerm(title);
-      if (knownReleaseKeys.has(releaseKey)) continue;
-      const details = await musicBrainzGet(`release/${id}`, { inc: "recordings+artist-credits+labels", fmt: "json" }, env);
-      next.musicbrainzReleases.push({
-        id: details.id,
-        title: details.title,
-        date: details.date,
-        score: release?.score,
-        tracks: trackTitlesFromMusicBrainzRelease(details),
-      });
-      next.terms.push(...termsFromMusicBrainzRelease(details));
-      knownReleaseKeys.add(releaseKey);
-      added += 1;
+      const exact = matchingCatalogRelease(releases, candidate.artist, candidate.release);
+      if (exact && await addCatalogRelease(next, exact, candidate.artist, env)) next.sources.push("transcript_mentioned_musicbrainz");
     } catch (error) {
-      next.sources.push(`mentioned_release_musicbrainz_error:${error instanceof Error ? error.name : "Error"}`);
+      next.sources.push(catalogFailure("mentioned_release_musicbrainz", error));
+      break;
     }
   }
-
-  if (!added) return glossary;
   next.terms = dedupeTerms(next.terms);
-  next.sources = dedupeTerms([...next.sources, "transcript_mentioned_musicbrainz"], 40);
+  next.references = uniqueMusicReferences(next.references || []);
+  next.sources = dedupeTerms(next.sources, 40);
   return next;
 }
 
@@ -6217,52 +6254,12 @@ function dedupeMentionedReleaseCandidates(candidates: MentionedReleaseCandidate[
   return out;
 }
 
-function isLikelyMentionedReleaseMatch(release: Record<string, unknown>, candidate: MentionedReleaseCandidate) {
-  const score = Number(release.score || 0);
-  if (Number.isFinite(score) && score < 80) return false;
-  const title = stringValue(release.title);
-  if (!title) return false;
-  if (!releaseTitleMatchesMention(title, candidate.release)) return false;
-  const artistNames = artistCreditNames(release["artist-credit"]);
-  return artistNames.some((name) => artistMentionMatchesMusicBrainz(name, candidate.artist));
-}
-
-function releaseTitleMatchesMention(title: string, mention: string) {
-  const titleKey = normalizeTitleForMentionMatch(title);
-  const mentionKey = normalizeTitleForMentionMatch(mention);
-  return titleKey === mentionKey || stripLeadingThe(titleKey) === stripLeadingThe(mentionKey);
-}
-
-function artistMentionMatchesMusicBrainz(artist: string, mention: string) {
-  const artistKey = normalizeTitleForMentionMatch(artist);
-  const mentionKey = normalizeTitleForMentionMatch(mention);
-  return artistKey === mentionKey || stripLeadingThe(artistKey) === stripLeadingThe(mentionKey);
-}
-
-function normalizeTitleForMentionMatch(value: string) {
-  return normalizeEntityPatchTerm(value).replace(/[^\p{L}\p{N}$]+/gu, " ").replace(/\s+/g, " ").trim();
-}
-
-function stripLeadingThe(value: string) {
-  return value.replace(/^the\s+/, "");
-}
-
 async function searchMusicBrainzReleases(artist: Maybe<string>, album: string, env: Env) {
   let query = `release:"${escapeLucene(album)}"`;
   if (artist) query = `artist:"${escapeLucene(artist)}" AND ${query}`;
-  const data = await musicBrainzGet("release", { query, fmt: "json", limit: "2" }, env);
+  const data = await musicBrainzGet("release", { query, limit: "10" }, env);
   const releases = Array.isArray(data.releases) ? data.releases as Array<Record<string, unknown>> : [];
   return releases.sort((a, b) => Number(b.score || 0) - Number(a.score || 0));
-}
-
-async function musicBrainzGet(entity: string, params: Record<string, string>, env: Env) {
-  const url = new URL(`https://musicbrainz.org/ws/2/${entity}`);
-  for (const [key, value] of Object.entries(params)) url.searchParams.set(key, value);
-  const response = await fetch(url, {
-    headers: { "User-Agent": env.MUSICBRAINZ_USER_AGENT || "scribe-automation/0.1" },
-  });
-  if (!response.ok) throw new Error(`MusicBrainz failed: ${response.status}`);
-  return response.json<Record<string, unknown>>();
 }
 
 function termsFromMusicBrainzRelease(release: Record<string, unknown>) {
