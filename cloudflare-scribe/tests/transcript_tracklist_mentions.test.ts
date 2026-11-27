@@ -1,0 +1,46 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import { applyTracklistMentions } from "../src/transcript_tracklist_mentions.ts";
+const list = [
+  "Ahh World (I Won The Alpha Bet)",
+  "Field Notes",
+  "Jheri Curl Jump",
+  "Show Me Missouri in Mink",
+];
+const one = { find: "A World, I Won the Alphabet", replace: list[0] };
+const two = { find: "Jerry Curl Jump", replace: list[2] };
+test("checks distinctive words, the track introduction and neighboring songs before restoring a spelling", () => {
+  const body =
+    "The record kicks off with A World, I Won the Alphabet. Then we get Field Notes. Jerry Curl Jump is next.";
+  assert.equal(
+    applyTracklistMentions(body, list, [one, two]).text,
+    body.replace(one.find, one.replace).replace(two.find, two.replace),
+  );
+  const multi = { find: "Show Me Missouri and Mink", replace: list[3] };
+  assert.equal(
+    applyTracklistMentions("The song Show Me Missouri and Mink.", list, [multi]).text,
+    "The song Show Me Missouri in Mink.",
+  );
+  assert.equal(
+    applyTracklistMentions("We heard Show Me Missouri and Mink.", list, [multi]).applied.length,
+    0,
+  );
+  assert.equal(
+    applyTracklistMentions("The song Show Me Missouri and Mink by Some Other Band.", list, [multi]).applied
+      .length,
+    0,
+  );
+});
+test("preserves partial spoken titles, token counts in numbered titles and ambiguous siblings", () => {
+  assert.equal(
+    applyTracklistMentions("The track Show Me Missouri.", list, [
+      { find: "Show Me Missouri", replace: list[3] },
+    ]).applied.length,
+    0,
+  );
+  assert.equal(
+    applyTracklistMentions("The track Jerry Curl Jump.", [...list, "Some Other Curl Jump"], [two]).applied
+      .length,
+    0,
+  );
+});

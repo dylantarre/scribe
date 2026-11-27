@@ -1,3 +1,10 @@
+import { applyTracklistMentions } from "./transcript_tracklist_mentions";
+import { readTranscriptPatchResponse } from "./transcript_patch_response";
+import { applyCitedMentions } from "./transcript_cited_mentions";
+import { applyCreditAlignment } from "./transcript_credit_alignment";
+import { verifyTranscriptArtistLookups } from "./transcript_artist_lookup";
+import { fetchCreditedAlbumTracks, linkedListReviews, monthlyAlbumCredits, previousArtistReviews, unseparatedReviewIds } from "./transcript_source_credits";
+import { applyReleaseMentions } from "./transcript_release_mentions";
 import { applyContextualEntityCorrections } from "./transcript_entity_matcher";
 import { verifyTranscriptCatalogPairs } from "./transcript_catalog_pairs";
 import { applyCatalogPatchProposals } from "./transcript_catalog_patches";
@@ -1863,24 +1870,26 @@ async function correctTranscriptIfEnabled(
   const maxCorrectionWords = Number(env.TRANSCRIPT_CORRECTION_MAX_WORDS || "") || 4500;
   const overLimit = wordCount > maxCorrectionWords;
   const references = glossary.references || [];
-  let modelPatches: EntityCorrectionPatch[] = [];
-  let pairs: unknown = [];
-  let modelFailed = false;
-  if (!overLimit) {
+  const checkCredits = references.some(ref => ref.kind !== "artist"
+    && ["video_review","video_roundup","video_album_list"].includes(ref.origin));
+  const fetchPatches = async (credited: boolean) => {
     try {
-      const response = await requestEntityCorrectionPatches(env, metadata, transcriptText, glossary, patchModel);
-      modelPatches = response.patches;
-      pairs = response.pairs;
+      return await requestEntityCorrectionPatches(env, metadata, transcriptText, glossary, patchModel, credited);
     } catch (error) {
-      modelFailed = true;
-      console.warn("OpenRouter entity patch correction failed; retaining verified local corrections", error);
+      console.warn("Entity correction request failed; using available verified corrections", error);
+      return undefined;
     }
-  }
-
-  const discovered = await verifyTranscriptCatalogPairs(transcriptText, pairs, env);
+  };
+  const [primary, creditPass] = overLimit ? [] : await Promise.all([
+    fetchPatches(false), checkCredits ? fetchPatches(true) : undefined,
+  ]);
+  const modelFailed = !overLimit && !primary;
+  const modelPatches = primary?.patches || [];
+  const discovered = await verifyTranscriptCatalogPairs(transcriptText, primary?.pairs, env);
   const abbreviated = applyPairedCatalogAbbreviations(discovered.text, glossary.inferredArtist, references);
-  const catalog = applyCatalogPatchProposals(abbreviated.text, modelPatches, references);
-  const contextual = applyContextualEntityCorrections(catalog.text, references);
+  const originalSources = references.filter(ref => !["video_album_list","earlier_video_review","artist_release_page"].includes(ref.origin));
+  const catalog = applyCatalogPatchProposals(abbreviated.text, modelPatches, originalSources);
+  const contextual = applyContextualEntityCorrections(catalog.text, originalSources);
   const credited = editorVerifiedArtistPatches(contextual.text, glossary.creditedArtists || []);
   const scoped = [...discovered.applied, ...abbreviated.applied, ...catalog.applied, ...contextual.applied];
   const scopedProposals = new Set(scoped.map(edit => edit.find.trim().toLowerCase() + "\n" + edit.replace.toLowerCase()));
@@ -1888,19 +1897,35 @@ async function correctTranscriptIfEnabled(
     ...credited, ...deterministicEntityCorrectionPatches(contextual.text, glossary),
     ...modelPatches.filter(patch => !scopedProposals.has(patch.find.toLowerCase() + "\n" + patch.replace.toLowerCase())),
   ];
-  const result = applyEntityCorrectionPatches(contextual.text, patches, glossary);
+  const legacy = applyEntityCorrectionPatches(contextual.text, patches, glossary);
+  const cited = applyCitedMentions(legacy.text, creditPass?.creditMentions, references);
+  const artistLookups = await verifyTranscriptArtistLookups(cited.text, [...legacy.rejected, ...(creditPass?.artists || [])], env, {
+    title: metadata.title, knownArtists: references.filter(ref => ref.kind === "artist").map(ref => ref.name), maxRequests: 4,
+  });
+  const verifiedProposals = [...modelPatches, ...(creditPass?.patches || [])];
+  const aligned = applyCreditAlignment(artistLookups.text, references, glossary.trackHints || [], verifiedProposals);
+  const artistTracks = references.filter(ref => ref.origin === "artist_release_page" && ref.kind === "track").map(ref => ref.name);
+  const reviewedRelease = glossary.musicbrainzReleases.find(release => glossary.inferredAlbum && typeof release.title === "string"
+    && catalogKey(release.title) === catalogKey(glossary.inferredAlbum));
+  const tracklist = artistTracks.length ? artistTracks : arrayOfStrings(reviewedRelease?.tracks);
+  const tracks = applyTracklistMentions(aligned.text, tracklist, verifiedProposals);
+  const releases = applyReleaseMentions(tracks.text, references);
+  const result = {...legacy, text: releases.text};
+  const extraChanges = cited.applied.length + artistLookups.applied.length + aligned.applied.length + tracks.applied.length + releases.applied.length;
   const modelStatus = overLimit ? "skipped_long_transcript" : modelFailed ? "error" : "completed";
-  const source = scoped.length ? "catalog_verified_corrections" : result.applied.length
+  const source = scoped.length || extraChanges ? "catalog_verified_corrections" : result.applied.length
     ? (result.applied.every(patch => patch.source === "editor_verified_artist") ? "editor_verified_artist" : "openrouter_patch")
     : overLimit ? "openrouter_patch_skipped_long_transcript" : modelFailed ? "openrouter_patch_error_fallback" : "openrouter_patch_noop";
   await storeCorrectionPatchAudit(env, metadata.videoId, result, patchModel, source, modelStatus, {
     ...(overLimit ? { wordCount, maxCorrectionWords } : {}),
-    catalog: { sources: glossary.sources, referenceCount: references.length, discovered: discovered.applied, abbreviations: abbreviated.applied,
-      unresolved: discovered.unresolved, proposed: catalog.applied, contextual: contextual.applied },
+    catalog: { sources: glossary.sources, referenceCount: references.length, creditPassStatus: overLimit || !checkCredits ? "skipped" : creditPass ? "completed" : "unavailable", cited: cited.applied, rejectedCitations: cited.rejected, discovered: discovered.applied, abbreviations: abbreviated.applied,
+      unresolved: discovered.unresolved, proposed: catalog.applied, contextual: contextual.applied,
+      artistLookups: artistLookups.applied, unresolvedArtists: artistLookups.unresolved, artistRequests: artistLookups.requests,
+      creditAlignment: aligned.applied, tracklist: tracks.applied, releaseMentions: releases.applied },
   });
   const key = await storeCorrectedTranscript(env, metadata.videoId, result.text, patchModel, source, transcriptText);
   return {
-    key, text: result.text, skipped: false, patchApplied: scoped.length + result.applied.length > 0,
+    key, text: result.text, skipped: false, patchApplied: scoped.length + extraChanges + result.applied.length > 0,
     patchSkipped: overLimit, patchErrorFallback: modelFailed,
   };
 }
@@ -1911,6 +1936,7 @@ async function requestEntityCorrectionPatches(
   transcriptText: string,
   glossary: GlossaryResult,
   model: string,
+  credited = false,
 ) {
   const response = await fetch(env.OPENROUTER_API_URL || "https://openrouter.ai/api/v1/chat/completions", {
     method: "POST",
@@ -1932,7 +1958,7 @@ Never add title quotes, italic markers, bold markers, Markdown, or HTML. Present
         },
         {
           role: "user",
-          content: buildEntityPatchPrompt(metadata, glossary, transcriptText),
+          content: buildEntityPatchPrompt(metadata, glossary, transcriptText, credited),
         },
       ],
     }),
@@ -1940,8 +1966,10 @@ Never add title quotes, italic markers, bold markers, Markdown, or HTML. Present
   if (!response.ok) throw new Error(`OpenRouter entity patch correction failed: ${response.status} ${await response.text()}`);
 
   const payload = await response.json<Record<string, unknown>>();
-  const parsed = JSON.parse(extractOpenRouterText(payload).trim().replace(/^```(?:json)?\s*/i, "").replace(/\s*```$/i, "")) as unknown;
-  return { patches: parseEntityCorrectionPatches(parsed), pairs: recordValue(parsed)?.pairs };
+  const choice = arrayOfRecords(payload.choices)[0];
+  const parsed = readTranscriptPatchResponse(extractOpenRouterText(payload), choice?.finish_reason === "length");
+  const record = recordValue(parsed);
+  return { patches: parseEntityCorrectionPatches(parsed), pairs: record?.pairs, creditMentions: record?.creditMentions, artists: Array.isArray(record?.artists) ? record.artists.slice(0,8) : [] };
 }
 
 async function loadExistingCorrectedTranscript(env: Env, videoId: string, transcriptText: string) {
@@ -2206,11 +2234,11 @@ function punctuationRepairImproved(
   return after.maxWordsBetweenSentencePunctuation <= before.maxWordsBetweenSentencePunctuation;
 }
 
-function buildEntityPatchPrompt(metadata: VideoPayload, glossary: GlossaryResult, transcriptText: string) {
+function buildEntityPatchPrompt(metadata: VideoPayload, glossary: GlossaryResult, transcriptText: string, credited = false) {
   return `Return entity correction patches for this transcript.
 
 Rules:
-- Return JSON in this shape only: {"patches":[{"find":"exact text from transcript","replace":"corrected text","occurrences":"first|all","reason":"short audit note","confidence":0.0}],"pairs":[{"kind":"track|release","artist":"candidate canonical artist","title":"candidate canonical title","heardArtist":"exact spoken artist","heardTitle":"exact spoken title"}]}
+- Return JSON in this shape only: {"patches":[{"find":"exact text from transcript","replace":"corrected text","occurrences":"first|all","reason":"short audit note","confidence":0.0}],"pairs":[{"kind":"track|release","artist":"candidate canonical artist","title":"candidate canonical title","heardArtist":"exact spoken artist","heardTitle":"exact spoken title"}]${credited ? ',"artists":[{"heardArtist":"exact spoken artist","artist":"proposed artist spelling","work":"optional song or release mentioned nearby"}],"creditMentions":[{"kind":"artist|track|release","find":"exact misheard span","name":"name in the supplied credits","context":"exact unique excerpt containing this occurrence"}]' : ""}}
 - "find" must be an exact contiguous substring from the transcript. Keep it as short as possible.
 - "replace" must preserve the same spoken words except for entity spelling, capitalization, or official stylization.
 - Follow The Needle Drop transcript correction rules (${STYLE_GUIDE_VERSION}):
@@ -2218,7 +2246,9 @@ ${styleGuideBullets(TRANSCRIPT_ENTITY_CORRECTION_RULES)}
 - Use "occurrences":"first" unless every identical occurrence is the same entity/title.
 - Do not patch ordinary grammar, filler words, profanity, jokes, sentence wording, numbers, or paragraphing.
 - Do not include title quotes, italics, bold, Markdown, HTML, speaker labels, timestamps, headings, bullets, explanations outside JSON, or patches longer than one short phrase.
-- For up to three unfamiliar artist and work pairs explicitly linked in one phrase of the transcript, you may propose a catalog search in "pairs". Copy the two heard spans verbatim, give your best proposed artist and work spellings, and use kind "track" or "release". Use [] if no pair qualifies. These suggestions require independent verification.
+${credited ? `- Compare the transcript with the attributed credits below. For a clearly misheard credited name, return one creditMentions entry per occurrence. "context" must quote the original transcript exactly, with enough surrounding words to identify a single occurrence. Include the nearby artist/work credit or the words indicating a performer, album or song when present. Only restore the name actually spoken; skip presenter nicknames and abbreviated references. Prefer creditMentions over duplicate patches for the same occurrence.
+- For a suspected misheard artist who lacks a video credit, include the exact heard name and proposed spelling in "artists". Include a song, album or bandmate only when the transcript mentions it. An independent catalog identity and local evidence are required.
+` : ""}- For up to three unfamiliar artist and work pairs explicitly linked in one phrase of the transcript, you may propose a catalog search in "pairs". Copy the two heard spans verbatim, give your best proposed artist and work spellings, and use kind "track" or "release". Use [] if no pair qualifies. These suggestions require independent verification.
 - Prefer no patch over a risky patch.
 
 Video metadata:
@@ -2231,7 +2261,11 @@ ${JSON.stringify({
     inferred_album: glossary.inferredAlbum,
     description_excerpt: metadata.description?.slice(0, 3000),
   }, null, 2)}
-
+${credited ? `
+Attributed music credits (change only an occurrence referring to that specific performer or work):
+${(glossary.references || []).filter(ref => ref.origin !== "musicbrainz_catalog").slice(0,180)
+    .map(ref => [ref.kind,ref.name,ref.artist].filter(Boolean).join(" | ")).join("\n")}
+` : ""}
 Reviewed artist's other catalog releases (use only for a work actually named):
 ${(glossary.references || []).filter(ref => ref.origin === "musicbrainz_catalog").map(ref => ref.name).join(" | ")}
 
@@ -6102,6 +6136,10 @@ async function buildMusicGlossary(metadata: VideoPayload, env: Env): Promise<Glo
   const inferredArtist = subject || subjectTerms[0];
   const roundup = roundupTrackCredits(metadata);
   const references = metadataReferences(metadata.title || "", subject, inferredAlbum, roundup);
+  const channel = metadata.channelId || "";
+  const title = metadata.title || "";
+  const description = metadata.description || "";
+  const monthly = monthlyAlbumCredits(channel, title, description);
   const creditedArtists = dedupeTerms(references.filter((ref) => ref.kind === "artist").map((ref) => ref.name));
   const trackHints = reviewArtist && inferredAlbum ? reviewTrackHints(metadata.description || "") : [];
   const rawTerms = [inferredArtist, inferredAlbum, ...references.map((ref) => ref.name),
@@ -6139,6 +6177,31 @@ async function buildMusicGlossary(metadata: VideoPayload, env: Env): Promise<Glo
       }
     } catch (error) {
       result.sources.push(catalogFailure("musicbrainz", error));
+    }
+  }
+  references.push(...monthly);
+  if (monthly.length) result.sources.push("youtube_monthly_album_list");
+  if (metadata.publishedAt) {
+    const ids = unseparatedReviewIds(channel, title, description);
+    try {
+      const linked = await linkedListReviews(env.DB, channel, ids, metadata.publishedAt);
+      const previous = subject ? await previousArtistReviews(env.DB, channel, subject, metadata.publishedAt) : [];
+      references.push(...linked, ...previous);
+      if (linked.length) result.sources.push("linked_review_titles");
+      if (previous.length) result.sources.push("previous_youtube_review_titles");
+    } catch (error) {
+      result.sources.push(catalogFailure("video_review_history", error));
+    }
+  }
+  if (reviewArtist && inferredAlbum && references.some(ref => ref.origin === "video_review" && ref.kind === "release")) {
+    try {
+      const tracks = await fetchCreditedAlbumTracks(description, reviewArtist, inferredAlbum);
+      if (tracks.length) {
+        references.push(...tracks);
+        result.sources.push("artist_release_page");
+      }
+    } catch (error) {
+      result.sources.push(catalogFailure("artist_release_page", error));
     }
   }
   result.references = uniqueMusicReferences(references);
@@ -6697,7 +6760,7 @@ function cleanReviewTarget(value: Maybe<string>) {
     .replace(/\s*[\[(][^\])]*(?:review|reaction)[^\])]*[\])]\s*$/i, "")
     .replace(/\s+(?:album|ep|mixtape|project|track|single|song|video)?\s*review\b.*$/i, "")
     .replace(/\s+(?:reaction|first impressions|not good|classic review|worst to best)\b.*$/i, "")
-    .replace(/^[ "'`]+|[ "'`]+$/g, "")
+    .replace(/^(["'`])(.+)\1$/u, "$2")
     .replace(/\s+/g, " ");
   return cleaned || undefined;
 }

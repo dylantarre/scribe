@@ -2,7 +2,7 @@ export interface MusicReference {
   kind: "artist" | "release" | "track";
   name: string;
   artist?: string;
-  origin: "video_review" | "video_roundup" | "musicbrainz_release" | "musicbrainz_catalog";
+  origin: "video_review" | "video_roundup" | "musicbrainz_release" | "musicbrainz_catalog" | "video_album_list" | "earlier_video_review" | "artist_release_page";
 }
 
 export function catalogKey(value: string) {
@@ -11,9 +11,9 @@ export function catalogKey(value: string) {
 
 export function uniqueMusicReferences(references: readonly MusicReference[]) {
   const seen = new Set<string>();
-  return references.filter(({ kind, name, artist }) => {
+  return references.filter(({ kind, name, artist, origin }) => {
     if (!name.trim() || name.length > 150) return false;
-    const key = [kind, name.toLowerCase(), artist?.toLowerCase() ?? ""].join("\n");
+    const key = [kind, name.toLowerCase(), artist?.toLowerCase() ?? "", origin].join("\n");
     if (seen.has(key)) return false;
     seen.add(key);
     return true;
@@ -55,8 +55,10 @@ export function metadataReferences(
     references.push({ kind: "artist", name: credit.artist, origin: "video_roundup" });
     const [track, feature] = credit.track.split(/\s+(?:ft\.|feat\.|featuring)\s+/i, 2);
     references.push({ kind: "track", name: track, artist: credit.artist, origin: "video_roundup" });
-    if (feature && !/[,&;()[\]]|\s(?:x|and)\s/i.test(feature)) {
-      references.push({ kind: "artist", name: feature, origin: "video_roundup" });
+    if (feature && !/[;()[\]]/.test(feature)) {
+      for (const name of feature.split(/,\s+/)) {
+        if (name.trim()) references.push({kind:"artist", name:name.trim(), origin:"video_roundup"});
+      }
     }
   }
   return uniqueMusicReferences(references);
