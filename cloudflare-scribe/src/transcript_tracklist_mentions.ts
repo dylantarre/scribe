@@ -1,3 +1,4 @@
+import { changesSpokenTitleWords } from "./transcript_title_spelling.ts";
 type Patch = { find: string; replace: string };
 type TrackEdit = { offset: number; find: string; replace: string; kind: "track"; reason: string };
 const strip = (s: string) =>
@@ -56,6 +57,15 @@ export function applyTracklistMentions(
     seen.add(heard + "\n" + official);
     const a = heard.split(" "),
       b = official.split(" ");
+    // Reject added or removed whole function words. A different syllable at
+    // the same spoken position can still identify the credited song.
+    if (changesSpokenTitleWords(p.find, target)) {
+      const content = (tokens: string[]) =>
+        tokens
+          .filter((t) => !/^(?:a|an|the|my|your|his|her|its|our|their|and|or|but|nor)$/u.test(t))
+          .join("");
+      if (content(a) === content(b)) continue;
+    }
     const compounds = (parts: string[]) =>
       new Set(
         parts.flatMap((part, i) =>

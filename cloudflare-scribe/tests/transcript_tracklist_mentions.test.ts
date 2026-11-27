@@ -44,3 +44,13 @@ test("preserves partial spoken titles, token counts in numbered titles and ambig
     0,
   );
 });
+
+test("the review tracklist cannot add an unspoken article", () => {
+  const heard = "I Don't Drink Whiskey Anymore";
+  const title = "I Don’t Drink The Whiskey Anymore";
+  const passage = "The song " + heard + " follows Standing Still.";
+  assert.equal(
+    applyTracklistMentions(passage, ["Standing Still", title], [{ find: heard, replace: title }]).text,
+    passage,
+  );
+});
