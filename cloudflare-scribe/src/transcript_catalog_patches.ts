@@ -29,6 +29,12 @@ function similarSpokenName(find: string, name: string) {
 export function applyCatalogPatchProposals(text: string, patches: readonly Proposal[], references: readonly MusicReference[]) {
   const edits = new Map<number, Edit>();
   const conflicts = new Set<number>();
+  const repeated = new Map<string, number>();
+  for (const patch of patches.slice(0, 80)) {
+    if (patch.occurrences !== "first") continue;
+    const key = JSON.stringify([patch.find, patch.replace]);
+    repeated.set(key, 1 + (repeated.get(key) || 0));
+  }
   const seen = new Set<string>();
   for (const {find, replace, occurrences} of patches.slice(0, 80)) {
     const key = JSON.stringify([find, replace]);
@@ -40,15 +46,29 @@ export function applyCatalogPatchProposals(text: string, patches: readonly Propo
     const refs = references.filter(ref => ref.name === replace);
     if (!refs.length || new Set(refs.map(ref => ref.kind + "/" + (ref.artist || "").toLowerCase())).size !== 1) continue;
     const {kind} = refs[0];
-    const escaped = find.replace(/[.*+?^${}()|[\]\\]/g, "\\$&").replace(/\s+/g, "[ \\t]+");
+    let escaped = find.replace(/[.*+?^${}()|[\]\\]/g, "\\$&").replace(/\s+/g, "[ \\t]+");
+    // Whisper can break a hyphenated word across two text blocks. Only bridge
+    // that break for a verified single-word track on the identified release.
+    if (kind === "track" && refs.some(ref => ref.origin === "musicbrainz_release")
+        && /^\p{L}+-\p{L}+$/u.test(find) && /^\p{L}+$/u.test(replace) && letters(find) === letters(replace)) {
+      escaped = escaped.replace("-", "-[ \\t]*(?:\\r?\\n[ \\t]*){0,2}");
+    }
     const pattern = new RegExp(`(?<![\\p{L}\\p{N}\\p{M}$])${escaped}(?![\\p{L}\\p{N}\\p{M}$])`, "gu");
     let remaining = occurrences === "all" ? 20 : typeof occurrences === "number" ? Math.min(20, occurrences) : 1;
+    // Some model responses request "first" once for each separate mention of
+    // the headlining artist. Any additional use must have its own music cue.
+    let extra = kind === "artist" && refs.some(ref => ref.origin === "video_review")
+      ? Math.min(19, (repeated.get(key) || 1) - 1) : 0;
     for (const match of text.matchAll(pattern)) {
-      if (remaining <= 0) break;
+      if (remaining <= 0 && extra <= 0) break;
       const offset = match.index, heard = match[0];
       const before = text.slice(Math.max(0, offset - 75), offset);
       const after = text.slice(offset + heard.length, offset + heard.length + 75);
-      if (/^[’']s\b/i.test(after)) continue;
+      const possessiveMusic = /^[’']s\s+(?:[\p{L}-]+\s+){0,3}(?:albums?|tracks?|songs?|records?|music|catalog|discography)\b/iu.test(after);
+      const artistContext = possessiveMusic || /^\s+(?:albums?|tracks?|songs?|records?|fans|catalog|discography|faves)\b/i.test(after)
+        || (/\bAnthony Fantano[,]?\s+$/i.test(before) && /^,?\s+forever\b/i.test(after));
+      if (/^[’']s\b/i.test(after) && !(extra > 0 && possessiveMusic)) continue;
+      if (remaining <= 0 && !artistContext) continue;
       const cued = kind === "artist" ? /\b(?:from|by|rapper|singer|artist|producer|band|featuring)\s+$/i.test(before)
         : kind === "track" ? /\b(?:track|single|song|opener|closer|cut)(?:\s+(?:called|titled))?[,\s"“]+$/i.test(before)
         : /\b(?:record|album|project|EP|mixtape)(?:\s+(?:called|titled))?[,\s"“]+$/i.test(before);
@@ -63,7 +83,8 @@ export function applyCatalogPatchProposals(text: string, patches: readonly Propo
         if ((after[0] !== "." && !replace.endsWith(after[0])) || /^[.!?]{2}/.test(after)) continue;
         span += after[0];
       }
-      remaining--;
+      if (remaining > 0) remaining--;
+      else extra--;
       const existing = edits.get(offset);
       if (existing && (existing.find !== span || existing.replace !== replace)) conflicts.add(offset);
       edits.set(offset, {offset, find: span, replace, kind, reason: "model_proposal_verified_by_video_or_catalog"});
