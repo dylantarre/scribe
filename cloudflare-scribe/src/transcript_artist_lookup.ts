@@ -208,6 +208,144 @@ function explicitlyCreditsPerformer(before: string, after: string, identity: Ide
     (music.test(clauseBefore) || /\b(?:Mr\.|Ms\.|frontman|frontwoman|vocalist)\s*$/i.test(before))
   );
 }
+const guestVersion = /\b(?:version|remix|mix|duet)\s+(?:with|featuring)\s+$/i;
+function describesNamedGuest(before: string, title: string) {
+  const named = new RegExp(
+    `\\b(?:song|single|track|recording)\\s+(?:(?:called|titled)\\s+)?["“]?${escaped(title)}(?![\\p{L}\\p{N}])`,
+    "iu",
+  ).exec(before);
+  if (!named) return false;
+  const bridge = before.slice(named.index + named[0].length);
+  return (
+    bridge.length <= 135 &&
+    guestVersion.test(bridge) &&
+    !/\b(?:unlike|instead|next|different song|another song|songs?|singles?|tracks?|recordings?)\b/i.test(
+      bridge,
+    )
+  );
+}
+function potentialNamedGuest(text: string, p: ArtistProposal) {
+  const heard = p.heard.split(/\s+/),
+    name = p.artist.split(/\s+/);
+  if (
+    heard.length !== 2 ||
+    name.length !== 2 ||
+    heard.some((w) => compact(w).length < 4) ||
+    name.some((w) => !/^\p{Lu}[\p{L}'’-]+$/u.test(w))
+  )
+    return false;
+  const undouble = (word: string) => compact(word).replace(/(.)\1+/g, "$1");
+  const consonants = (word: string) =>
+    undouble(word)
+      .replace(/[aeiouy]/g, "")
+      .replace(/[mn]$/, "n");
+  if (
+    !heard.some((word, i) => undouble(word) === undouble(name[i])) ||
+    !heard.every(
+      (word, i) =>
+        undouble(word) === undouble(name[i]) ||
+        (compact(word).slice(0, 2) === compact(name[i]).slice(0, 2) &&
+          consonants(word) === consonants(name[i]) &&
+          Math.abs(compact(word).length - compact(name[i]).length) <= 1),
+    )
+  )
+    return false;
+  return offsets(text, p.heard).some((offset) => {
+    const before = text.slice(Math.max(0, offset - 170), offset);
+    return guestVersion.test(before) && /\b(?:song|single|track|recording)\s+\p{L}/iu.test(before);
+  });
+}
+
+function nearbyGivenNames(
+  text: string,
+  anchors: readonly ArtistEdit[],
+  people: Map<string, Identity | undefined>,
+  known: readonly string[],
+) {
+  const edits: ArtistEdit[] = [];
+  for (const anchor of anchors) {
+    const identity = people.get(compact(anchor.replace));
+    if (identity?.type !== "Person") continue;
+    const source = anchor.find.split(/\s+/),
+      verified = identity.name.split(/\s+/);
+    if (source.length !== 2 || verified.length !== 2) continue;
+    const heard = source[0],
+      given = verified[0];
+    const undouble = (v: string) => compact(v).replace(/(.)\1+/g, "$1");
+    if (
+      heard.length < 4 ||
+      given.length < 4 ||
+      !/^\p{Lu}[\p{L}'’-]+$/u.test(given) ||
+      surface(heard) === surface(given) ||
+      COMMON_ANCHOR.test(heard) ||
+      !(undouble(heard) === undouble(given) || plausible(heard, given))
+    )
+      continue;
+    const against = [...known, ...identity.otherResultNames].filter(
+      (name) =>
+        compact(name) !== compact(identity.name) &&
+        [compact(heard), compact(given)].includes(compact(name.split(/\s+/)[0])),
+    );
+    const start = anchor.offset + anchor.find.length;
+    const excerpt = text.slice(start, start + 850);
+    const actor = escaped(heard);
+    const venue = new RegExp(
+      `\\b(?:at|inside|outside|beside|behind|near|toward|into|in)\\s+(?:(?:the|a|our|that|this|their)\\s+)?${actor}\\b|\\b(?:wedding|village|town|parish|old)\\s+${actor}\\b|\\b${actor}\\s+(?:hall|venue|doors?|windows?|bells?|acoustics|building|service|choir)\\b`,
+      "iu",
+    );
+    const changeOfTopic =
+      /\b(?:next (?:artist|performer|song|track)|moving on|(?:entering|coming in) at number|we (?:also )?have (?:a )?(?:new|another) one|meanwhile)\b/i;
+    const competingCredit = new RegExp(
+      `\\b(?:with|featuring|singer|rapper|vocalist|by)\\s+${actor}\\s+(?:[\\p{Ll}]{1,3}\\s+){0,2}([\\p{L}][\\p{L}'’-]+)`,
+      "giu",
+    );
+    for (const at of offsets(excerpt, heard, true)) {
+      const to = at + heard.length,
+        original = excerpt.slice(at, to),
+        before = excerpt.slice(0, at),
+        after = excerpt.slice(to, to + 125);
+      const immediate = before.slice(-70);
+      if (
+        changeOfTopic.test(before) ||
+        venue.test(before + " " + original + after.slice(0, 45)) ||
+        against.some((other) => offsets(before + " " + after, other, true).length) ||
+        Array.from(before.matchAll(competingCredit)).some(
+          (m) => /^\p{Lu}/u.test(m[1]) && surface(m[1]) !== surface(verified[1]),
+        )
+      )
+        continue;
+      const pred =
+        /^\s+(?:coming in\s+(?:adds?|brings?)|(?:helps?\s+)?(?:adds?|brings?)\s+(?:an? |the |some |more |something )|changes?\s+(?:the )?(?:vibe|sound|feel|tone)|sings?|raps?|harmonizes?|performs?)\b/i.test(
+          after,
+        );
+      const edition =
+        /\b(?:the|this)\s+$/i.test(immediate) &&
+        /^\s+(?:edition|version)\s+(?:makes?|adds?|brings?)\b/i.test(after);
+      if (
+        /\b(?:including|such as|alongside|list of)\s+[^.!?;]{0,80}$/iu.test(immediate) ||
+        /(?:\p{Lu}[\p{L}’'-]+,\s*){1,3}(?:and|or)\s+$/u.test(immediate)
+      )
+        continue;
+      if (!edition && (!pred || /\b(?:the|a|an|our|their)\s+$/i.test(immediate))) continue;
+      if (
+        !/\b(?:song|track|single|remix|vocals?|lyrics|verse|chorus|harmonies|new version)\b/i.test(
+          immediate + " " + after,
+        )
+      )
+        continue;
+      edits.push({
+        offset: start + at,
+        find: original,
+        replace: given,
+        kind: "artist",
+        artistId: identity.id,
+        reason: "nearby performer first name after a verified full artist credit",
+      });
+    }
+  }
+  return edits;
+}
+
 function corroboration(text: string, at: number, p: ArtistProposal, identity: Identity, title: string) {
   const end = at + p.heard.length;
   const before = text.slice(Math.max(0, at - 195), at);
@@ -240,6 +378,12 @@ function corroboration(text: string, at: number, p: ArtistProposal, identity: Id
     } else {
       // Bind the artist and title in the same spoken construction: a nearby catalog title
       // alone could refer to the next performer or a common word in ordinary speech.
+      if (
+        identity.type === "Person" &&
+        describesNamedGuest(before, a.name) &&
+        !identity.otherResultNames.some((name) => compact(name) === compact(p.heard))
+      )
+        return `guest version of verified ${a.type}: ${a.name}`;
       const name = escaped(a.name),
         work = "(?:album|track|song|single|mixtape|EP|LP|record|project)";
       const link = `(?:['’]s?[ \\t]+|[ \\t]+(?:(?:over here|here)[ \\t]+)?(?:with|released|dropped|recorded)[ \\t]+)`;
@@ -297,7 +441,7 @@ export async function verifyTranscriptArtistLookups(
     const p = readProposal(raw);
     if (
       !p ||
-      !plausible(p.heard, p.artist) ||
+      !(plausible(p.heard, p.artist) || potentialNamedGuest(transcript, p)) ||
       known.has(compact(p.artist)) ||
       !offsets(transcript, p.heard).length
     )
@@ -308,6 +452,10 @@ export async function verifyTranscriptArtistLookups(
       candidates.push(p);
     }
   }
+  // An explicit guest version gives the detail lookup a named work to verify.
+  // Check those requests first within the existing per-video budget.
+  const guests = new Set(candidates.filter((p) => potentialNamedGuest(transcript, p)));
+  candidates.sort((a, b) => Number(guests.has(b)) - Number(guests.has(a)));
   for (const p of candidates) {
     const key = compact(p.artist);
     if (!identities.has(key)) {
@@ -348,7 +496,12 @@ export async function verifyTranscriptArtistLookups(
     let found = false;
     for (const at of offsets(transcript, p.heard).slice(0, 20)) {
       const why = corroboration(transcript, at, p, identity, options.title || "");
-      if (!why || p.heard === replacement) continue;
+      if (
+        !why ||
+        p.heard === replacement ||
+        (!plausible(p.heard, p.artist) && !why.startsWith("guest version of verified "))
+      )
+        continue;
       applied.push({
         offset: at,
         find: p.heard,
@@ -371,7 +524,24 @@ export async function verifyTranscriptArtistLookups(
           (a.offset !== b.offset || a.find !== b.find || a.replace !== b.replace),
       ),
   );
-  const edits = [...new Map(safe.map((e) => [e.offset, e])).values()].sort((a, b) => a.offset - b.offset);
+  const prior = [...new Map(safe.map((e) => [e.offset, e])).values()];
+  const partial = nearbyGivenNames(transcript, prior, identities, options.knownArtists || []);
+  const additions = partial.filter(
+    (edit) =>
+      ![...prior, ...partial].some(
+        (other) =>
+          other !== edit &&
+          edit.offset < other.offset + other.find.length &&
+          other.offset < edit.offset + edit.find.length &&
+          (other.artistId !== edit.artistId ||
+            other.offset !== edit.offset ||
+            other.find !== edit.find ||
+            other.replace !== edit.replace),
+      ),
+  );
+  const edits = [...new Map([...prior, ...additions].map((e) => [e.offset, e])).values()].sort(
+    (a, b) => a.offset - b.offset,
+  );
   let cursor = 0,
     text = "";
   for (const e of edits) {

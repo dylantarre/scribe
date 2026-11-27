@@ -138,6 +138,57 @@ test("a catalog display name preserves an explicitly proposed possessive and ref
   });
   const text = "The Strokes singer Julian Casablanca’s dissing me on the album.";
   const p = { heardArtist: "Julian Casablanca’s", artist: "Julian Casablancas'" };
-  assert.equal((await verify(text, [p], env)).text, "The Strokes singer Julian Casablancas’ dissing me on the album.");
+  assert.equal(
+    (await verify(text, [p], env)).text,
+    "The Strokes singer Julian Casablancas’ dissing me on the album.",
+  );
   assert.equal((await verify(text, [{ ...p, artist: "Julian Casablancas" }], env)).text, text);
+});
+
+test("a verified personal credit can supply only a nearby heard first name in a performer role", async (t) => {
+  const spy = catalog(t, "Brooke Vale");
+  const p = { heardArtist: "brook Vale", artist: "Brooke Vale" };
+  const source =
+    "There’s a new remix with brook Vale. This song works. Brook coming in adds a new vocal dynamic. Brook changes the vibe of the song. The brook edition makes this song more fun. The old brook has a bridge. A music video at the brook looks nice.";
+  const expected = source
+    .replace("brook Vale", "Brooke Vale")
+    .replace("Brook coming", "Brooke coming")
+    .replace("Brook changes", "Brooke changes")
+    .replace("The brook edition", "The Brooke edition");
+  const r = await verify(source, [p], env);
+  assert.equal(r.text, expected);
+  assert.equal(spy.mock.callCount(), 2);
+  assert.ok(
+    r.applied.every((e) => e.artistId === a && source.slice(e.offset, e.offset + e.find.length) === e.find),
+  );
+});
+
+test("new subjects, venues, lists and a different similarly named performer break first-name reuse", async (t) => {
+  catalog(t, "Brooke Vale");
+  const p = { heardArtist: "brook Vale", artist: "Brooke Vale" };
+  const pre = "A new remix with brook Vale. I like this song. ";
+  for (const passage of [
+    "They filmed it at the brook. Brook changes the vibe of the song.",
+    "Next artist: Brook changes the vibe of the song.",
+    "The remix with Brook Moss was released. Brook changes the vibe of the song.",
+    "The guest list includes artists such as Fern, Jules, and Brook singing on the song.",
+    "Brook, Kate and Ian are on vocals.",
+  ]) {
+    const r = await verify(pre + passage, [p], env, { knownArtists: ["Brook Moss"] });
+    assert.equal(r.text, pre.replace("brook Vale", "Brooke Vale") + passage);
+  }
+});
+
+test("a named guest version ties a two-part mishearing to the same catalog work", async (t) => {
+  catalog(t, "Chappell Roan", { "release-groups": [{ id: b, title: "expectations" }] });
+  const p = { heardArtist: "chapel Rome", artist: "Chappell Roan" };
+  const positive =
+    "That would be the song Expectations from the new album. And this is the version with chapel Rome. Chapel's the venue name.";
+  assert.equal((await verify(positive, [p], env)).text, positive.replace("chapel Rome", "Chappell Roan"));
+  for (const text of [
+    "These are our expectations. A new song has arrived. This is the version with chapel Rome.",
+    "The song Expectations was decent. A different song is out. This is the version with chapel Rome.",
+    "The song Something Else is out. This is the version with chapel Rome.",
+  ])
+    assert.equal((await verify(text, [p], env)).text, text);
 });

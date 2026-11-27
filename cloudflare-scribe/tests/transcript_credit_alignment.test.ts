@@ -226,3 +226,44 @@ test("overlapping repeated names still detect another musician with a multipart 
     input,
   );
 });
+
+test("a monthly EP or LP credit can confirm an introduced artist from its listed format", () => {
+  const refs = [artist("NEKRA", "video_album_list"), release("Is It Really Living? EP", "NEKRA")];
+  const phrase = "We have this new Necra EP, new ish Necra EP over here. Necra is my friend.";
+  const result = run(phrase, refs, [], []);
+  assert.equal(result.text, "We have this new NEKRA EP, new ish NEKRA EP over here. Necra is my friend.");
+  assert.equal(result.applied.length, 2);
+  for (const wording of [
+    "the new Necra LP",
+    "the new necra EP",
+    "the Necra EP",
+    "the new Necra EP by Another Band",
+  ])
+    assert.equal(run(wording, refs, [], []).text, wording);
+  assert.equal(run(phrase, [...refs, release("Necra", "Someone Else")], [], []).text, phrase);
+  assert.equal(run(phrase, [artist("NEKRA"), track("Is It Really Living?", "NEKRA")], [], []).text, phrase);
+});
+
+test("a numbered part uses the credited spelling only with an exact spoken sequence and track introduction", () => {
+  const title = "No Future Pt. 1 & 2",
+    heard = "no future parts one and two";
+  const refs = [artist("Meiv"), track(title, "Meiv")];
+  assert.equal(
+    run("The track is called " + heard + ".", refs, [], [proposal(heard, title)]).text,
+    "The track is called " + title + ".",
+  );
+  for (const phrase of [
+    "no future parts two and one",
+    "no future parts one and three",
+    "no future parts one or two",
+    "parts one and two",
+  ])
+    assert.equal(
+      run("The track is called " + phrase + ".", refs, [], [proposal(phrase, title)]).applied.length,
+      0,
+    );
+  assert.equal(
+    run("I see " + heard + " in my future.", refs, [], [proposal(heard, title)]).applied.length,
+    0,
+  );
+});

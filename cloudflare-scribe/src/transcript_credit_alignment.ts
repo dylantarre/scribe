@@ -100,6 +100,12 @@ function proposalWords(text: string) {
   return (text.match(wordPattern) || []).map(literal).map((w) => (w === "&" ? "and" : w));
 }
 
+function numberedForm(value: string) {
+  return proposalWords(value)
+    .map((w) => (/^(?:pt|pts|part|parts)$/.test(w) ? "part" : smallNumbers[w] || w))
+    .join(" ");
+}
+
 function includesName(text: string, name: string) {
   return (" " + proposalWords(text).join(" ") + " ").includes(" " + proposalWords(name).join(" ") + " ");
 }
@@ -514,6 +520,16 @@ export function applyCreditAlignment(
   if (!text || !references.length) return { text, applied };
   const names = prepare(references, trackHints, patches);
   const primary = references.find((r) => r.kind === "artist" && r.origin === "video_review");
+  const monthlyFormats = new Map<string, Set<string>>();
+  for (const ref of references) {
+    if (ref.origin !== "video_album_list" || ref.kind !== "release" || !ref.artist) continue;
+    const format = ref.name.match(/\b(EP|LP)$/i)?.[1].toUpperCase();
+    if (!format) continue;
+    const key = literal(ref.artist);
+    const formats = monthlyFormats.get(key) || new Set<string>();
+    formats.add(format);
+    monthlyFormats.set(key, formats);
+  }
   const conflictingShorthands = new Set<string>();
   for (const p of patches) {
     const n = names.find(
@@ -710,6 +726,28 @@ export function applyCreditAlignment(
         after,
       ) ||
         /^['’]s\s+(?:new|latest|music|lyrics|voice|album|record|songs|catalog)\b/i.test(after));
+    // A monthly list explicitly credits both the artist and the work's format.
+    // In “the new [name] EP”, require that format, a distinctive proper name,
+    // and a unique near-identical pronunciation among all the listed credits.
+    const format = after.match(/^\s+(EP|LP)\b(?!\s+(?:by|from)\b)/i)?.[1].toUpperCase();
+    const heardForm = form(h.text);
+    const monthlyArtist =
+      n.kind === "artist" &&
+      n.words === 1 &&
+      heardParts.length === 1 &&
+      startsProper &&
+      n.form.length >= 5 &&
+      heardForm !== n.form &&
+      format &&
+      monthlyFormats.get(literal(n.name))?.has(format) &&
+      /\b(?:new(?:[- ]?ish)?|latest|debut|upcoming|forthcoming)\s+$/i.test(before) &&
+      sound(heardForm) === sound(n.form) &&
+      close(heardForm, n.form, 1) &&
+      !names.some(
+        (other) =>
+          literal(other.name) !== literal(n.name) &&
+          (close(heardForm, other.form, 1) || sound(heardForm) === sound(other.form)),
+      );
     const heardStem = literal(h.text).replace(/'s$/, "");
     const nextWords = after.trimStart().split(/\s+/);
     const repeated = literal(nextWords[0] || "") === heardStem;
@@ -738,13 +776,32 @@ export function applyCreditAlignment(
     )
       continue;
     const shortCredit = groupCredit && h.exact && /\d/.test(n.name);
+    // Numbered parts have an exact spoken equivalent. Keep the credited
+    // conjunction, every numeral, and the entire title stem in order.
+    const numberedTitle =
+      n.kind === "track" &&
+      titleMention &&
+      /\bpts?\.?\s+\d/i.test(n.name) &&
+      /\bparts?\s+/i.test(h.text) &&
+      direct.has([literal(h.text), literal(n.name)].join("\n")) &&
+      numberedForm(h.text) === numberedForm(n.name);
     const proposedTitle =
       n.kind === "track" &&
       titleMention &&
       startsProper &&
       n.form.length >= 6 &&
       direct.has([literal(h.text), literal(n.name)].join("\n"));
-    if (!otherCredit && !localName && !reviewMention && !subject && !shortCredit && !proposedTitle) continue;
+    if (
+      !otherCredit &&
+      !localName &&
+      !reviewMention &&
+      !subject &&
+      !shortCredit &&
+      !proposedTitle &&
+      !monthlyArtist &&
+      !numberedTitle
+    )
+      continue;
     if (n.kind !== "artist" && !titleMention && !h.model && !startsProper) continue;
     if (n.kind === "release" && !otherCredit) continue;
     if (n.hint && !cued && !otherCredit) continue;
@@ -754,11 +811,15 @@ export function applyCreditAlignment(
       (n.words === 1 || !fullName) &&
       !h.exact &&
       !h.model &&
+      !monthlyArtist &&
       !(otherCredit && startsProper && n.form.length >= 6)
     )
       continue;
     if (h.exact && !h.model && !fullName && n.form.length < 6) continue;
-    if (h.text.includes("&") !== n.name.includes("&") || h.text.includes("/") !== n.name.includes("/"))
+    if (
+      (!numberedTitle && h.text.includes("&") !== n.name.includes("&")) ||
+      h.text.includes("/") !== n.name.includes("/")
+    )
       continue;
     if (n.hint && n.name === n.name.toUpperCase()) {
       // An uppercase listening list gives lexical information but cannot supply
@@ -780,11 +841,13 @@ export function applyCreditAlignment(
       find: h.text,
       replace: replacement,
       kind: n.kind,
-      reason: subject
-        ? "artist_first_name_confirmed_by_review_and_model"
-        : otherCredit
-          ? "aligned_artist_and_work_in_video_credits"
-          : "complete_name_in_credited_music_context",
+      reason: monthlyArtist
+        ? "artist_introduced_with_listed_release_format"
+        : subject
+          ? "artist_first_name_confirmed_by_review_and_model"
+          : otherCredit
+            ? "aligned_artist_and_work_in_video_credits"
+            : "complete_name_in_credited_music_context",
     });
   }
   edits.push(...neighboringRoundupCredits(text, references, patches, occupied, edits));

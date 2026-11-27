@@ -54,3 +54,19 @@ test("the review tracklist cannot add an unspoken article", () => {
     passage,
   );
 });
+
+test("a ligature in a complete title can be verified by an explicitly adjacent song", () => {
+  const heard = "Famous Vagrant",
+    title = "Fæmous Vagrant",
+    list = [title, "Plume"];
+  const p = { find: heard, replace: title };
+  assert.equal(
+    applyTracklistMentions('Whether it’s Famous Vagrant or "Plume", I liked both.', list, [p]).text,
+    'Whether it’s Fæmous Vagrant or "Plume", I liked both.',
+  );
+  assert.equal(applyTracklistMentions("A Famous Vagrant came into the room.", list, [p]).applied.length, 0);
+  assert.equal(
+    applyTracklistMentions("The song Famous Vagrant.", [...list, "Famous Vagrant"], [p]).applied.length,
+    0,
+  );
+});

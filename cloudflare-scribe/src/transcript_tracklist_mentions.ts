@@ -82,7 +82,15 @@ export function applyTracklistMentions(
         ...b.filter((w) => w.length >= 5 && foldedSource.has(w)),
       ]),
     ];
-    if (anchors.length < 2 || !near(a.join(""), b.join(""))) continue;
+    // Some artist-published tracklists use a ligature for a spoken vowel.
+    // Match every other letter and require a second distinctive, intact word.
+    const ligatureSpelling =
+      anchors.length >= 1 &&
+      /[æœ]/u.test(official) &&
+      new RegExp("^" + esc(official).replace(/æ/g, "(?:ae|a|e)").replace(/œ/g, "(?:oe|o|e)") + "$", "u").test(
+        heard,
+      );
+    if (!ligatureSpelling && (anchors.length < 2 || !near(a.join(""), b.join("")))) continue;
     if (
       cleanList.some(
         (name, i) =>
@@ -116,8 +124,8 @@ export function applyTracklistMentions(
         (n, i) =>
           i !== idx &&
           Math.abs(i - idx) <= 3 &&
-          n.length >= 7 &&
-          (i < idx ? left : right).includes(" " + n + " "),
+          ((n.length >= 7 && (i < idx ? left : right).includes(" " + n + " ")) ||
+            (ligatureSpelling && i === idx + 1 && n.length >= 3 && right.startsWith(" or " + n + " "))),
       );
       if (!intro && !sibling) continue;
       if (!intro && !(m[0].match(/\p{Lu}/gu) || []).length) continue;
