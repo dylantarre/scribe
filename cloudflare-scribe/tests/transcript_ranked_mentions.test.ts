@@ -181,6 +181,9 @@ test("an artist repeat needs the same heard spelling, a local initial credit and
     "The moon park record holder lives here.",
     "They filed a moon park record.",
     "I like the moon park photo album.",
+    "I like the moon park album of family photographs.",
+    "I saw the moon park track an animal.",
+    "I watched the moon park single out a visitor.",
     "The Moon Parks album came out yesterday.",
     "I liked a moon-park album.",
     "\n\nMy favorite moon park record.",
@@ -195,6 +198,18 @@ test("an artist repeat needs the same heard spelling, a local initial credit and
       after,
     );
   }
+  const chained =
+    start +
+    "Some words. ".repeat(8) +
+    "A moon park song. " +
+    "Some words. ".repeat(8) +
+    "Another moon park album.";
+  assert.equal(
+    applyRankedMentions(chained, refs).applied.filter(
+      (e) => e.reason === "nearby_repeated_ranked_artist_before_music_work",
+    ).length,
+    1,
+  );
   assert.equal(applyRankedMentions("My favorite moon park record.", refs).applied.length, 0);
   assert.equal(
     applyRankedMentions(start + "a moon park song.", refs).text,

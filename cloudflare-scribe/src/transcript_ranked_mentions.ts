@@ -297,25 +297,23 @@ function pairedArtistRepeats(text: string, edits: readonly RankedEdit[]): Ranked
       "giu",
     );
     for (const match of passage.matchAll(pattern)) {
-      if (match[2].toLowerCase() === "record") {
+      const after = passage.slice(match.index + match[0].length);
+      if (/^[ \t]+album[ \t]+of[ \t]+/iu.test(after)) continue;
+      if (/^(?:record|track|single)$/iu.test(match[2])) {
         const before = passage.slice(0, match.index);
-        const after = passage.slice(match.index + match[0].length);
-        // In ordinary speech a record can also be a statistic, file or a verb.
+        // These words can also be verbs or part of a non-musical compound.
         if (
           !/\b(?:best|favorite|favourite|latest|debut|studio|first|last|previous|new|greatest)\s+$/iu.test(
             before,
           ) ||
-          !/^[ \t]+record[.,!?]/iu.test(after)
+          !/^[ \t]+(?:record|track|single)[.,!?]/iu.test(after)
         )
           continue;
       }
       const offset = start + match.index;
-      if (
-        [...edits, ...repeats].some(
-          (other) => offset < other.offset + other.find.length && other.offset < offset + match[0].length,
-        )
-      )
-        continue;
+      const overlapping = (other: RankedEdit) =>
+        offset < other.offset + other.find.length && other.offset < offset + match[0].length;
+      if (edits.some(overlapping) || repeats.some(overlapping)) continue;
       repeats.push({
         ...anchor,
         offset,
