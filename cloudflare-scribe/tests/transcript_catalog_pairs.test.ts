@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test, { type TestContext } from "node:test";
-import { verifyTranscriptCatalogPairs } from "../src/transcript_catalog_pairs.ts";
+import { catalogPairQueryBudget, verifyTranscriptCatalogPairs } from "../src/transcript_catalog_pairs.ts";
 
 const groupId = "c41347b7-c93c-42d8-825b-529c7de0bed2";
 const artistId = "3cdb40fe-a63e-4bb9-b40d-17cda5f50979";
@@ -110,4 +110,16 @@ test("source-only discovery ignores ordinary phrases, quoted conversation and in
     assert.equal(res.unresolved[0].heardTitle, "Gray Area");
     api.mock.restore();
   }
+});
+
+test("separate transcript sections reuse catalog evidence without spending a second query or sharing a text offset", async (t) => {
+  const fetcher = provider(t, verified);
+  const shared = catalogPairQueryBudget();
+  const first = await verifyTranscriptCatalogPairs(source, [proposal], env, shared);
+  const secondText = "A longer introduction. " + source;
+  const second = await verifyTranscriptCatalogPairs(secondText, [proposal], env, shared);
+  assert.equal(fetcher.mock.callCount(), 1);
+  assert.equal(first.applied.length, 2);
+  assert.deepEqual(second.applied.map(e => e.offset), first.applied.map(e => e.offset + secondText.indexOf(source)));
+  assert.ok(second.applied.every(e => secondText.slice(e.offset, e.offset + e.find.length) === e.find));
 });

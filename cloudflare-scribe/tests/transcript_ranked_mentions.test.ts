@@ -37,6 +37,7 @@ test("resolves independently paired artists and preserves possessives and origin
       (e) => raw.slice(e.offset, e.offset + e.find.length) === e.find && e.sourceUrl === source,
     ),
   );
+  assert.deepEqual(result.applied.map(edit => edit.rank), [35, 33, 31, 33]);
   assert.deepEqual(applyRankedMentions(result.text, rankings, []).applied, []);
 });
 

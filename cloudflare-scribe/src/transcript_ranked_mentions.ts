@@ -10,6 +10,7 @@ type RankedEdit = {
   replace: string;
   kind: "artist" | "track";
   reason: string;
+  rank?: number;
   sourceUrl: string;
 };
 type Candidate = RankedEdit & { distance: number };
@@ -100,7 +101,7 @@ function matchRankedList(
     last: number,
     target: string,
     kind: RankedEdit["kind"],
-    sourceUrl: string,
+    source: (typeof entries)[number],
     reason: string,
   ) {
     if (first < 0 || last >= words.length || first > last) return;
@@ -147,10 +148,10 @@ function matchRankedList(
     if (d > cutoff || (a.length !== b.length && !common.length && left !== right)) return;
     if (a.length === b.length && a.length > 1 && !common.length && a.some((t, i) => t[0] !== b[i][0])) return;
     const replacement = preserveBreaks(find, target);
-    candidates.push({ offset: start, find, replace: replacement, kind, sourceUrl, reason, distance: d });
+    candidates.push({ offset: start, find, replace: replacement, kind, sourceUrl: source.sourceUrl, rank: source.rank, reason, distance: d });
   }
 
-  function nextTo(hit: Span, target: string, kind: RankedEdit["kind"], sourceUrl: string) {
+  function nextTo(hit: Span, target: string, kind: RankedEdit["kind"], source: (typeof entries)[number]) {
     const n = keys(target).length;
     if (!n || n > 12) return;
     for (let gap = 0; gap <= 2; gap++) {
@@ -179,7 +180,7 @@ function matchRankedList(
             !/(?:\b(?:by|from|track|song|single|play|playing|featuring|than|with)|[:,;])\s*$/iu.test(prior)
           )
             continue;
-          consider(first, last, target, kind, sourceUrl, "adjacent_ranked_artist_and_track");
+          consider(first, last, target, kind, source, "adjacent_ranked_artist_and_track");
         }
       }
     }
@@ -191,8 +192,8 @@ function matchRankedList(
         other.title.toLowerCase() === row.title.toLowerCase() &&
         other.artist.toLowerCase() !== row.artist.toLowerCase(),
     );
-    if (!ambiguousTitle) for (const hit of row.trackHits) nextTo(hit, row.artist, "artist", row.sourceUrl);
-    for (const hit of row.artistHits) nextTo(hit, row.title, "track", row.sourceUrl);
+    if (!ambiguousTitle) for (const hit of row.trackHits) nextTo(hit, row.artist, "artist", row);
+    for (const hit of row.artistHits) nextTo(hit, row.title, "track", row);
     const previous = entries[i - 1],
       next = entries[i + 1],
       title = keys(row.title),
@@ -231,7 +232,7 @@ function matchRankedList(
           text.slice(Math.max(0, words[first].start - 40), words[first].start),
         );
         if (namedPerformer || (cue && proposed.has(heard + "\n" + title.join(" ")))) {
-          consider(first, last, row.title, "track", row.sourceUrl, "ranked_neighbors_and_attributed_song");
+          consider(first, last, row.title, "track", row, "ranked_neighbors_and_attributed_song");
         }
       }
     }
