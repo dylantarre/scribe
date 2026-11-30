@@ -148,7 +148,16 @@ function matchRankedList(
     if (d > cutoff || (a.length !== b.length && !common.length && left !== right)) return;
     if (a.length === b.length && a.length > 1 && !common.length && a.some((t, i) => t[0] !== b[i][0])) return;
     const replacement = preserveBreaks(find, target);
-    candidates.push({ offset: start, find, replace: replacement, kind, sourceUrl: source.sourceUrl, rank: source.rank, reason, distance: d });
+    candidates.push({
+      offset: start,
+      find,
+      replace: replacement,
+      kind,
+      sourceUrl: source.sourceUrl,
+      rank: source.rank,
+      reason,
+      distance: d,
+    });
   }
 
   function nextTo(hit: Span, target: string, kind: RankedEdit["kind"], source: (typeof entries)[number]) {
@@ -257,6 +266,67 @@ function matchRankedList(
   return applied;
 }
 
+// An immediately repeated spelling can describe another song or album by the paired artist.
+// Only use the original, already resolved credit as an anchor. A repeat cannot seed more repeats.
+function pairedArtistRepeats(text: string, edits: readonly RankedEdit[]): RankedEdit[] {
+  const artists = edits.filter((e) => e.kind === "artist" && e.reason === "adjacent_ranked_artist_and_track");
+  const repeats: RankedEdit[] = [];
+  for (const anchor of artists) {
+    if (!/^[\p{L}\p{M}\p{N}]+(?:[ \t]+[\p{L}\p{M}\p{N}]+)*$/u.test(anchor.find)) continue;
+    const heard = keys(anchor.find).join(" ");
+    if (
+      heard.length < 5 ||
+      artists.some((other) => keys(other.find).join(" ") === heard && other.replace !== anchor.replace)
+    )
+      continue;
+
+    const start = anchor.offset + anchor.find.length;
+    let passage = text.slice(start, start + 180).split(/\r?\n[ \t]*\r?\n/u, 1)[0];
+    const differentArtist = artists.find(
+      (other) =>
+        other.offset >= start && other.offset < start + passage.length && other.replace !== anchor.replace,
+    );
+    if (differentArtist) passage = passage.slice(0, differentArtist.offset - start);
+    const spelling = anchor.find
+      .trim()
+      .split(/[ \t]+/u)
+      .map(escape)
+      .join("[ \\t]+");
+    const pattern = new RegExp(
+      `(?<![\\p{L}\\p{M}\\p{N}'’–-])(${spelling})(?=[ \\t]+(album|EP|LP|single|song|track|record)\\b)`,
+      "giu",
+    );
+    for (const match of passage.matchAll(pattern)) {
+      if (match[2].toLowerCase() === "record") {
+        const before = passage.slice(0, match.index);
+        const after = passage.slice(match.index + match[0].length);
+        // In ordinary speech a record can also be a statistic, file or a verb.
+        if (
+          !/\b(?:best|favorite|favourite|latest|debut|studio|first|last|previous|new|greatest)\s+$/iu.test(
+            before,
+          ) ||
+          !/^[ \t]+record[.,!?]/iu.test(after)
+        )
+          continue;
+      }
+      const offset = start + match.index;
+      if (
+        [...edits, ...repeats].some(
+          (other) => offset < other.offset + other.find.length && other.offset < offset + match[0].length,
+        )
+      )
+        continue;
+      repeats.push({
+        ...anchor,
+        offset,
+        find: match[0],
+        reason: "nearby_repeated_ranked_artist_before_music_work",
+      });
+    }
+  }
+  return repeats;
+}
+
 export function applyRankedMentions(
   text: string,
   refs: readonly MusicReference[],
@@ -295,6 +365,8 @@ export function applyRankedMentions(
     if (!ambiguous && !applied.some((other) => other.offset === edit.offset && other.find === edit.find))
       applied.push(edit);
   }
+  applied.sort((a, b) => a.offset - b.offset);
+  applied.push(...pairedArtistRepeats(text, applied));
   applied.sort((a, b) => a.offset - b.offset);
   let result = text;
   for (const edit of [...applied].reverse())

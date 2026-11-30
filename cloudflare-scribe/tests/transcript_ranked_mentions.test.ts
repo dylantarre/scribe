@@ -37,7 +37,10 @@ test("resolves independently paired artists and preserves possessives and origin
       (e) => raw.slice(e.offset, e.offset + e.find.length) === e.find && e.sourceUrl === source,
     ),
   );
-  assert.deepEqual(result.applied.map(edit => edit.rank), [35, 33, 31, 33]);
+  assert.deepEqual(
+    result.applied.map((edit) => edit.rank),
+    [35, 33, 31, 33],
+  );
   assert.deepEqual(applyRankedMentions(result.text, rankings, []).applied, []);
 });
 
@@ -148,4 +151,53 @@ test("list rank and source boundaries prevent entries from unrelated pages backi
   ]) {
     assert.equal(applyRankedMentions(s, refs).applied.filter((x) => x.kind === "track").length, 0);
   }
+});
+
+test("repeats an already paired artist spelling locally at a music work, retaining the row provenance", () => {
+  const refs = [credit("He Would Have Laughed", "Deerhunter", 63)];
+  const s =
+    "Deer hunter. He would have laughed best deer hunter record. In my opinion, if you're going to pick a deer hunter album, this works.";
+  const r = applyRankedMentions(s, refs);
+  assert.equal(
+    r.text,
+    "Deerhunter. He would have laughed best Deerhunter record. In my opinion, if you're going to pick a Deerhunter album, this works.",
+  );
+  assert.deepEqual(
+    r.applied.map(({ kind, reason, rank, sourceUrl }) => [kind, reason, rank, sourceUrl]),
+    [
+      ["artist", "adjacent_ranked_artist_and_track", 63, source],
+      ["artist", "nearby_repeated_ranked_artist_before_music_work", 63, source],
+      ["artist", "nearby_repeated_ranked_artist_before_music_work", 63, source],
+    ],
+  );
+  assert.deepEqual(applyRankedMentions(r.text, refs).applied, []);
+});
+
+test("an artist repeat needs the same heard spelling, a local initial credit and music usage", () => {
+  const refs = [credit("Golden Shadows", "Moonpark", 8), credit("Blue Dreams", "Jonas Reeve", 7)];
+  const start = "Moon park, Golden Shadows. ";
+  for (const after of [
+    "I walked through the moon park.",
+    "The moon park record holder lives here.",
+    "They filed a moon park record.",
+    "I like the moon park photo album.",
+    "The Moon Parks album came out yesterday.",
+    "I liked a moon-park album.",
+    "\n\nMy favorite moon park record.",
+    "\r\n \r\nI liked a moon park album.",
+    "small talk ".repeat(24) + "My favorite moon park record.",
+    "Blue Dreams. Jonas Reve. My favorite moon park record.",
+  ]) {
+    const r = applyRankedMentions(start + after, refs);
+    assert.equal(
+      r.applied.filter((x) => x.reason === "nearby_repeated_ranked_artist_before_music_work").length,
+      0,
+      after,
+    );
+  }
+  assert.equal(applyRankedMentions("My favorite moon park record.", refs).applied.length, 0);
+  assert.equal(
+    applyRankedMentions(start + "a moon park song.", refs).text,
+    "Moonpark, Golden Shadows. a Moonpark song.",
+  );
 });
