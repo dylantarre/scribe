@@ -66,7 +66,7 @@ export async function musicBrainzGet(entity: string, params: Record<string, stri
     const response = await fetch(url, {
       headers: { "User-Agent": env.MUSICBRAINZ_USER_AGENT || DEFAULT_USER_AGENT, Accept: "application/json" },
       signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
-      redirect: "error",
+      redirect: "manual",
     });
     if (!response.ok) {
       if (response.status === 429 || response.status === 503) cooldown = retryCooldown(response);

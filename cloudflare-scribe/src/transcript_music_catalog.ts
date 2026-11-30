@@ -2,7 +2,9 @@ export interface MusicReference {
   kind: "artist" | "release" | "track";
   name: string;
   artist?: string;
-  origin: "video_review" | "video_roundup" | "musicbrainz_release" | "musicbrainz_catalog" | "video_album_list" | "earlier_video_review" | "artist_release_page";
+  sourceUrl?: string;
+  rank?: number;
+  origin: "video_review" | "video_roundup" | "musicbrainz_release" | "musicbrainz_catalog" | "video_album_list" | "earlier_video_review" | "artist_release_page" | "linked_ranked_list";
 }
 
 export function catalogKey(value: string) {
@@ -11,9 +13,9 @@ export function catalogKey(value: string) {
 
 export function uniqueMusicReferences(references: readonly MusicReference[]) {
   const seen = new Set<string>();
-  return references.filter(({ kind, name, artist, origin }) => {
+  return references.filter(({ kind, name, artist, origin, sourceUrl, rank }) => {
     if (!name.trim() || name.length > 150) return false;
-    const key = [kind, name.toLowerCase(), artist?.toLowerCase() ?? "", origin].join("\n");
+    const key = [kind, name.toLowerCase(), artist?.toLowerCase() ?? "", origin, sourceUrl, rank].join("\n");
     if (seen.has(key)) return false;
     seen.add(key);
     return true;

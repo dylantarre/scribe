@@ -139,10 +139,15 @@ function catalogIdentity(data: Record<string, unknown>, p: CatalogProposal, disc
   return matches.size === 1 && qualified.size === 1 ? matches.values().next().value : undefined;
 }
 
+export function catalogPairQueryBudget() {
+  return { queried: new Map<string, VerifiedPair | undefined>(), lookupErrors: new Map<string, string>() };
+}
+
 export async function verifyTranscriptCatalogPairs(
   transcript: string,
   proposals: unknown,
   env: { DB: D1Database; MUSICBRAINZ_USER_AGENT?: string; PUBLIC_BASE_URL?: string },
+  budget = catalogPairQueryBudget(),
 ): Promise<{ text: string; applied: CatalogEdit[]; unresolved: UnresolvedPair[] }> {
   const unresolved: UnresolvedPair[] = [];
   const proposed: Array<{ edits: CatalogEdit[]; index: number }> = [];
@@ -151,8 +156,7 @@ export async function verifyTranscriptCatalogPairs(
   const note = (index: number, reason: string) => unresolved.push({ ...proposalFrom(candidates[index]), index, reason });
   if (Array.isArray(proposals) && proposals.length > 12) unresolved.push({ index: 12, reason: "proposal_limit" });
   const verifiedLocations = new Set<string>();
-  const queried = new Map<string, VerifiedPair | undefined>();
-  const lookupErrors = new Map<string, string>();
+  const { queried, lookupErrors } = budget;
   for (const [index, raw] of candidates.entries()) {
     const discovered = index >= model.length;
     const p = proposalFrom(raw);

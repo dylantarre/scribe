@@ -121,7 +121,7 @@ export async function fetchCreditedAlbumTracks(description: string, artist: stri
   const link = artistAlbumLink(description);
   if (!link) return [];
   const response = await fetch(link, {
-    redirect: "error",
+    redirect: "manual",
     signal: AbortSignal.timeout(4500),
     headers: { Accept: "text/html", "User-Agent": "TheNeedleDropScribe/1.0 (+https://theneedledrop.com)" },
     cf: { cacheEverything: true, cacheTtlByStatus: { "200-299": 86400, "400-599": 0 } },

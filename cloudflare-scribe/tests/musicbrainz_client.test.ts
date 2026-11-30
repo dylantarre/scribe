@@ -41,6 +41,7 @@ test("artist browse caches only the single bounded, credit-matched album/EP page
     assert.equal(url.searchParams.get("inc"), "artist-credits");
     assert.match(new Headers(options.headers).get("User-Agent")!, /https:\/\//);
     assert.ok(options.signal);
+    assert.equal(options.redirect, "manual");
     return Response.json({ "release-groups": [hit, hit, { ...hit, id: artist, "primary-type": "Single" },
       { ...hit, id: artist, "artist-credit": [{ artist: { id: group } }] }] });
   });
@@ -80,5 +81,15 @@ test("provider backoff skips network requests across workflows, and errors stay 
   await assert.rejects(musicBrainzGet("release", { query: "artist" }, env), { code: "http_503" });
   await assert.rejects(musicBrainzGet("release", { query: "other" }, env), { code: "busy" });
   assert.equal(upstream.mock.callCount(), 1);
+  assert.equal(items.size, 0);
+});
+
+test("MusicBrainz redirects are rejected and never cached", async (t) => {
+  const { env, items } = fixture(t);
+  t.mock.method(globalThis, "fetch", async (_url: URL, options: RequestInit) => {
+    assert.equal(options.redirect, "manual");
+    return new Response(null, {status:302, headers:{Location:"https://example.org/"}});
+  });
+  await assert.rejects(musicBrainzGet("release", {query:"artist"}, env), {code:"http_302"});
   assert.equal(items.size, 0);
 });

@@ -3,10 +3,13 @@ import { readTranscriptPatchResponse } from "./transcript_patch_response";
 import { applyCitedMentions } from "./transcript_cited_mentions";
 import { applyCreditAlignment } from "./transcript_credit_alignment";
 import { verifyTranscriptArtistLookups } from "./transcript_artist_lookup";
+import { linkedRankedSongCredits } from "./transcript_ranked_sources";
 import { fetchCreditedAlbumTracks, linkedListReviews, monthlyAlbumCredits, previousArtistReviews, unseparatedReviewIds } from "./transcript_source_credits";
 import { applyReleaseMentions } from "./transcript_release_mentions";
 import { applyContextualEntityCorrections } from "./transcript_entity_matcher";
-import { verifyTranscriptCatalogPairs } from "./transcript_catalog_pairs";
+import { applyRankedMentions } from "./transcript_ranked_mentions";
+import { correctSectionBoundaries, correctionSections, sectionPromptContext, wholeTranscriptEdits, type CorrectionSection } from "./transcript_correction_sections";
+import { catalogPairQueryBudget, verifyTranscriptCatalogPairs } from "./transcript_catalog_pairs";
 import { applyCatalogPatchProposals } from "./transcript_catalog_patches";
 import { browseArtistReleaseGroups, musicBrainzGet, MusicBrainzError } from "./musicbrainz_client";
 import { applyPairedCatalogAbbreviations, catalogKey, creditedArtistId, matchingCatalogRelease, metadataReferences, releaseReferences, retrospectiveArtist, reviewTrackHints, uniqueMusicReferences, type MusicReference } from "./transcript_music_catalog";
@@ -611,7 +614,7 @@ export class ScribeWorkflow extends WorkflowEntrypoint<Env, VideoPayload> {
 
       const corrected = await workflowStep.do(
         "correct entity spellings",
-        { retries: { limit: 2, delay: "1 minute", backoff: "linear" }, timeout: "10 minutes" },
+        { retries: { limit: 2, delay: "1 minute", backoff: "linear" }, timeout: "30 minutes" },
         async () => correctTranscriptIfEnabled(this.env, metadata, transcript.text, transcriptGlossary),
       ) as { key?: string; text: string; skipped: boolean };
 
@@ -1852,6 +1855,16 @@ function offsetVttTimestamps(vttText: string, offsetSeconds: number) {
     .join("\n");
 }
 
+type CorrectionReply = {
+  patches: EntityCorrectionPatch[];
+  pairs?: unknown;
+  creditMentions?: unknown;
+  artists: unknown[];
+  truncated: boolean;
+};
+type CorrectionPass = { reply?: CorrectionReply; attempts: number; cached: boolean };
+type CorrectionEvidence = { primary: CorrectionPass; credit?: CorrectionPass };
+
 async function correctTranscriptIfEnabled(
   env: Env,
   metadata: VideoPayload,
@@ -1866,110 +1879,436 @@ async function correctTranscriptIfEnabled(
   const existing = await loadExistingCorrectedTranscript(env, metadata.videoId, transcriptText);
   if (existing) return existing;
 
-  const wordCount = transcriptWords(transcriptText).length;
-  const maxCorrectionWords = Number(env.TRANSCRIPT_CORRECTION_MAX_WORDS || "") || 4500;
-  const overLimit = wordCount > maxCorrectionWords;
+  const configuredLimit = Number(env.TRANSCRIPT_CORRECTION_MAX_WORDS);
+  const maxWords =
+    configuredLimit > 0 && Number.isFinite(configuredLimit) ? Math.max(1, Math.floor(configuredLimit)) : 4500;
+  const sections = correctionSections(transcriptText, maxWords);
   const references = glossary.references || [];
-  const checkCredits = references.some(ref => ref.kind !== "artist"
-    && ["video_review","video_roundup","video_album_list"].includes(ref.origin));
-  const fetchPatches = async (credited: boolean) => {
-    try {
-      return await requestEntityCorrectionPatches(env, metadata, transcriptText, glossary, patchModel, credited);
-    } catch (error) {
-      console.warn("Entity correction request failed; using available verified corrections", error);
-      return undefined;
-    }
+  const linked = references.filter((ref) => ref.origin === "linked_ranked_list");
+  const ordinary = linked.length
+    ? { ...glossary, references: references.filter((ref) => ref.origin !== "linked_ranked_list") }
+    : glossary;
+  const independentNames = new Set(
+    (ordinary.references || []).flatMap((ref) => [ref.name, ref.artist || ""]).map(catalogKey),
+  );
+  const exclusiveNames = new Set(
+    linked
+      .flatMap((ref) => [ref.name, ref.artist || ""])
+      .map(catalogKey)
+      .filter((name) => name && !independentNames.has(name)),
+  );
+  const checkCredits = references.some(
+    (ref) =>
+      ref.kind !== "artist" &&
+      ["video_review", "video_roundup", "video_album_list", "linked_ranked_list"].includes(ref.origin),
+  );
+  const evidence: CorrectionEvidence[] = [];
+  // At most two sections are in flight, with one primary and one applicable credit request per section.
+  for (let i = 0; i < sections.length; i += 2) {
+    const batch = await Promise.all(
+      sections.slice(i, i + 2).map(async (section) => {
+        const passage = transcriptText.slice(section.start, section.end);
+        const [primary, credit] = await Promise.all([
+          fetchCorrectionPass(env, metadata, passage, ordinary, patchModel, false, section, sections.length > 1),
+          checkCredits
+            ? fetchCorrectionPass(env, metadata, passage, glossary, patchModel, true, section, sections.length > 1)
+            : undefined,
+        ]);
+        return { primary, credit };
+      }),
+    );
+    evidence.push(...batch);
+  }
+
+  const budget = { pairs: catalogPairQueryBudget(), artistRequestsLeft: 4 };
+  const results: Awaited<ReturnType<typeof correctEntitySection>>[] = [];
+  for (const [i, section] of sections.entries()) {
+    results.push(
+      await correctEntitySection(
+        env,
+        metadata,
+        transcriptText.slice(section.start, section.end),
+        ordinary,
+        linked,
+        exclusiveNames,
+        evidence[i],
+        budget,
+        sections.length > 1,
+      ),
+    );
+  }
+
+  const bySection = <T,>(read: (r: (typeof results)[number]) => readonly T[]) =>
+    results.flatMap((result, i) =>
+      read(result).map((item) => (sections.length === 1 ? item : { ...item, section: i + 1 })),
+    );
+  const stage = <T extends { offset: number }>(
+    read: (r: (typeof results)[number]) => { inputLength: number; applied: readonly T[] },
+  ) => wholeTranscriptEdits(results.map(read));
+  const status = (pass: CorrectionPass | undefined) =>
+    !pass ? "skipped" : !pass.reply ? "error" : pass.reply.truncated ? "truncated" : "completed";
+  const coverage = sections.map((section, i) => ({
+    section: i + 1,
+    start: section.start,
+    end: section.end,
+    words: section.words,
+    primary: status(evidence[i].primary),
+    primaryAttempts: evidence[i].primary.attempts,
+    primaryCached: evidence[i].primary.cached,
+    credit: status(evidence[i].credit),
+    creditAttempts: evidence[i].credit?.attempts || 0,
+    creditCached: evidence[i].credit?.cached || false,
+  }));
+  const modelStatus = coverage.every((c) => c.primary === "completed")
+    ? "completed"
+    : coverage.every((c) => c.primary === "error")
+      ? "error"
+      : "partial";
+  const creditPassStatus = !checkCredits
+    ? "skipped"
+    : coverage.every((c) => c.credit === "completed")
+      ? "completed"
+      : coverage.every((c) => c.credit === "error")
+        ? "unavailable"
+        : "partial";
+  const incomplete = modelStatus !== "completed" || (checkCredits && creditPassStatus !== "completed");
+  const parts = results.map((r) => r.text);
+  const boundary =
+    parts.length > 1 && linked.length
+      ? correctSectionBoundaries(parts, (passage) => applyRankedMentions(passage, linked, []))
+      : { text: parts.join(""), applied: [] };
+  const result = {
+    text: boundary.text,
+    applied: bySection((r) => r.legacy.applied),
+    rejected: bySection((r) => r.legacy.rejected),
   };
-  const [primary, creditPass] = overLimit ? [] : await Promise.all([
-    fetchPatches(false), checkCredits ? fetchPatches(true) : undefined,
-  ]);
-  const modelFailed = !overLimit && !primary;
-  const modelPatches = primary?.patches || [];
-  const discovered = await verifyTranscriptCatalogPairs(transcriptText, primary?.pairs, env);
+  const catalog = {
+    sources: glossary.sources,
+    referenceCount: references.length,
+    creditPassStatus,
+    discovered: stage((r) => r.discovered),
+    unresolved: bySection((r) => r.discovered.unresolved),
+    abbreviations: stage((r) => r.abbreviated),
+    proposed: stage((r) => r.catalog),
+    contextual: stage((r) => r.contextual),
+    cited: stage((r) => r.cited),
+    rejectedCitations: bySection((r) => r.cited.rejected),
+    artistLookups: stage((r) => r.artistLookups),
+    unresolvedArtists: bySection((r) => r.artistLookups.unresolved),
+    artistRequests: 4 - budget.artistRequestsLeft,
+    creditAlignment: stage((r) => r.aligned),
+    tracklist: stage((r) => r.tracks),
+    releaseMentions: stage((r) => r.releases),
+    ranked: stage((r) => r.ranked),
+    rankedBoundary: boundary.applied,
+  };
+  const fromCatalog = [
+    catalog.discovered,
+    catalog.abbreviations,
+    catalog.proposed,
+    catalog.contextual,
+    catalog.cited,
+    catalog.artistLookups,
+    catalog.creditAlignment,
+    catalog.tracklist,
+    catalog.releaseMentions,
+    catalog.ranked,
+    catalog.rankedBoundary,
+  ].some((edits) => edits.length);
+  const source = fromCatalog
+    ? "catalog_verified_corrections"
+    : result.applied.length
+      ? result.applied.every((patch) => patch.source === "editor_verified_artist")
+        ? "editor_verified_artist"
+        : "openrouter_patch"
+      : modelStatus === "error"
+        ? "openrouter_patch_error_fallback"
+        : incomplete
+          ? "openrouter_patch_partial"
+          : "openrouter_patch_noop";
+  await storeCorrectionPatchAudit(env, metadata.videoId, result, patchModel, source, modelStatus, {
+    ...(sections.length > 1
+      ? {
+          wordCount: sections.reduce((sum, s) => sum + s.words, 0),
+          maxCorrectionWords: maxWords,
+          maxSectionWords: Math.min(maxWords, 1000),
+          coverage: {
+            sections: coverage,
+            primaryCompletedWords: coverage.reduce((sum, c) => sum + (c.primary === "completed" ? c.words : 0), 0),
+            creditCompletedWords: coverage.reduce((sum, c) => sum + (c.credit === "completed" ? c.words : 0), 0),
+          },
+        }
+      : {}),
+    catalog,
+  });
+  const key = await storeCorrectedTranscript(
+    env,
+    metadata.videoId,
+    result.text,
+    patchModel,
+    source,
+    transcriptText,
+    incomplete,
+  );
+  return {
+    key,
+    text: result.text,
+    skipped: false,
+    patchApplied: fromCatalog || result.applied.length > 0,
+    patchSkipped: false,
+    patchErrorFallback: incomplete,
+  };
+}
+
+async function correctEntitySection(
+  env: Env,
+  metadata: VideoPayload,
+  text: string,
+  glossary: GlossaryResult,
+  linked: MusicReference[],
+  exclusiveNames: Set<string>,
+  evidence: CorrectionEvidence,
+  budget: { pairs: ReturnType<typeof catalogPairQueryBudget>; artistRequestsLeft: number },
+  sectioned: boolean,
+) {
+  const primary = evidence.primary.reply,
+    credit = evidence.credit?.reply;
+  const references = glossary.references || [];
+  const inSection = (patch: EntityCorrectionPatch) => !sectioned || text.includes(patch.find);
+  const general = (name: unknown) => {
+    if (!exclusiveNames.size || typeof name !== "string") return true;
+    const normalized = " " + catalogKey(name) + " ";
+    return !Array.from(exclusiveNames).some((term) => normalized.includes(" " + term + " "));
+  };
+  const proposed = (primary?.patches || []).filter(inSection);
+  const supplemental = (credit?.patches || []).filter(inSection);
+  const modelPatches = proposed.filter((p) => general(p.replace));
+  const pairs = arrayOfRecords(primary?.pairs).filter((p) => general(p.artist) && general(p.title));
+  const discovered = await verifyTranscriptCatalogPairs(text, pairs, env, budget.pairs);
   const abbreviated = applyPairedCatalogAbbreviations(discovered.text, glossary.inferredArtist, references);
-  const originalSources = references.filter(ref => !["video_album_list","earlier_video_review","artist_release_page"].includes(ref.origin));
+  const originalSources = references.filter(
+    (ref) => !["video_album_list", "earlier_video_review", "artist_release_page"].includes(ref.origin),
+  );
   const catalog = applyCatalogPatchProposals(abbreviated.text, modelPatches, originalSources);
   const contextual = applyContextualEntityCorrections(catalog.text, originalSources);
   const credited = editorVerifiedArtistPatches(contextual.text, glossary.creditedArtists || []);
   const scoped = [...discovered.applied, ...abbreviated.applied, ...catalog.applied, ...contextual.applied];
-  const scopedProposals = new Set(scoped.map(edit => edit.find.trim().toLowerCase() + "\n" + edit.replace.toLowerCase()));
-  const patches = overLimit || modelFailed ? credited : [
-    ...credited, ...deterministicEntityCorrectionPatches(contextual.text, glossary),
-    ...modelPatches.filter(patch => !scopedProposals.has(patch.find.toLowerCase() + "\n" + patch.replace.toLowerCase())),
-  ];
+  const scopedProposals = new Set(
+    scoped.map((edit) => edit.find.trim().toLowerCase() + "\n" + edit.replace.trim().toLowerCase()),
+  );
+  const patches = !primary
+    ? credited
+    : [
+        ...credited,
+        ...deterministicEntityCorrectionPatches(contextual.text, glossary),
+        ...modelPatches.filter(
+          (patch) => !scopedProposals.has(patch.find.toLowerCase() + "\n" + patch.replace.toLowerCase()),
+        ),
+      ];
   const legacy = applyEntityCorrectionPatches(contextual.text, patches, glossary);
-  const cited = applyCitedMentions(legacy.text, creditPass?.creditMentions, references);
-  const artistLookups = await verifyTranscriptArtistLookups(cited.text, [...legacy.rejected, ...(creditPass?.artists || [])], env, {
-    title: metadata.title, knownArtists: references.filter(ref => ref.kind === "artist").map(ref => ref.name), maxRequests: 4,
+  const cited = applyCitedMentions(legacy.text, credit?.creditMentions, references);
+  const artists = arrayOfRecords(credit?.artists).filter((p) => general(p.artist));
+  const artistLookups = await verifyTranscriptArtistLookups(cited.text, [...legacy.rejected, ...artists], env, {
+    title: metadata.title,
+    knownArtists: references.filter((ref) => ref.kind === "artist").map((ref) => ref.name),
+    maxRequests: budget.artistRequestsLeft,
   });
-  const verifiedProposals = [...modelPatches, ...(creditPass?.patches || [])];
+  budget.artistRequestsLeft -= artistLookups.requests;
+  const verifiedProposals = [...modelPatches, ...supplemental.filter((p) => general(p.replace))];
   const aligned = applyCreditAlignment(artistLookups.text, references, glossary.trackHints || [], verifiedProposals);
-  const artistTracks = references.filter(ref => ref.origin === "artist_release_page" && ref.kind === "track").map(ref => ref.name);
-  const reviewedRelease = glossary.musicbrainzReleases.find(release => glossary.inferredAlbum && typeof release.title === "string"
-    && catalogKey(release.title) === catalogKey(glossary.inferredAlbum));
+  const artistTracks = references
+    .filter((ref) => ref.origin === "artist_release_page" && ref.kind === "track")
+    .map((ref) => ref.name);
+  const reviewedRelease = glossary.musicbrainzReleases.find(
+    (release) =>
+      glossary.inferredAlbum &&
+      typeof release.title === "string" &&
+      catalogKey(release.title) === catalogKey(glossary.inferredAlbum),
+  );
   const tracklist = artistTracks.length ? artistTracks : arrayOfStrings(reviewedRelease?.tracks);
   const tracks = applyTracklistMentions(aligned.text, tracklist, verifiedProposals);
   const releases = applyReleaseMentions(tracks.text, references);
-  const result = {...legacy, text: releases.text};
-  const extraChanges = cited.applied.length + artistLookups.applied.length + aligned.applied.length + tracks.applied.length + releases.applied.length;
-  const modelStatus = overLimit ? "skipped_long_transcript" : modelFailed ? "error" : "completed";
-  const source = scoped.length || extraChanges ? "catalog_verified_corrections" : result.applied.length
-    ? (result.applied.every(patch => patch.source === "editor_verified_artist") ? "editor_verified_artist" : "openrouter_patch")
-    : overLimit ? "openrouter_patch_skipped_long_transcript" : modelFailed ? "openrouter_patch_error_fallback" : "openrouter_patch_noop";
-  await storeCorrectionPatchAudit(env, metadata.videoId, result, patchModel, source, modelStatus, {
-    ...(overLimit ? { wordCount, maxCorrectionWords } : {}),
-    catalog: { sources: glossary.sources, referenceCount: references.length, creditPassStatus: overLimit || !checkCredits ? "skipped" : creditPass ? "completed" : "unavailable", cited: cited.applied, rejectedCitations: cited.rejected, discovered: discovered.applied, abbreviations: abbreviated.applied,
-      unresolved: discovered.unresolved, proposed: catalog.applied, contextual: contextual.applied,
-      artistLookups: artistLookups.applied, unresolvedArtists: artistLookups.unresolved, artistRequests: artistLookups.requests,
-      creditAlignment: aligned.applied, tracklist: tracks.applied, releaseMentions: releases.applied },
+  const rankedCitations = arrayOfRecords(credit?.creditMentions).flatMap((c) => {
+    if (
+      typeof c.name !== "string" ||
+      typeof c.find !== "string" ||
+      typeof c.context !== "string" ||
+      !c.find ||
+      !c.context.includes(c.find) ||
+      !text.includes(c.context) ||
+      text.indexOf(c.context) !== text.lastIndexOf(c.context)
+    )
+      return [];
+    return [{ find: c.find, replace: c.name }];
   });
-  const key = await storeCorrectedTranscript(env, metadata.videoId, result.text, patchModel, source, transcriptText);
+  const ranked = applyRankedMentions(releases.text, linked, [...proposed, ...supplemental, ...rankedCitations]);
+  const auditStage = <T,>(input: string, applied: T[]) => ({ inputLength: input.length, applied });
   return {
-    key, text: result.text, skipped: false, patchApplied: scoped.length + extraChanges + result.applied.length > 0,
-    patchSkipped: overLimit, patchErrorFallback: modelFailed,
+    text: ranked.text,
+    legacy: { applied: legacy.applied, rejected: legacy.rejected },
+    discovered: { ...auditStage(text, discovered.applied), unresolved: discovered.unresolved },
+    abbreviated: auditStage(discovered.text, abbreviated.applied),
+    catalog: auditStage(abbreviated.text, catalog.applied),
+    contextual: auditStage(catalog.text, contextual.applied),
+    cited: { ...auditStage(legacy.text, cited.applied), rejected: cited.rejected },
+    artistLookups: { ...auditStage(cited.text, artistLookups.applied), unresolved: artistLookups.unresolved },
+    aligned: auditStage(artistLookups.text, aligned.applied),
+    tracks: auditStage(aligned.text, tracks.applied),
+    releases: auditStage(tracks.text, releases.applied),
+    ranked: auditStage(releases.text, ranked.applied),
   };
 }
 
-async function requestEntityCorrectionPatches(
+class CorrectionRequestError extends Error {
+  readonly status: number;
+  readonly retryAfterMs: number;
+  constructor(response: Response) {
+    super(`OpenRouter entity correction failed with HTTP ${response.status}`);
+    this.status = response.status;
+    const retry = response.headers.get("Retry-After");
+    this.retryAfterMs = !retry
+      ? 500
+      : /^\d+$/.test(retry)
+        ? Number(retry) * 1000
+        : Math.max(0, Date.parse(retry) - Date.now()) || 500;
+  }
+}
+
+async function fetchCorrectionPass(
   env: Env,
   metadata: VideoPayload,
-  transcriptText: string,
+  text: string,
   glossary: GlossaryResult,
   model: string,
-  credited = false,
-) {
-  const response = await fetch(env.OPENROUTER_API_URL || "https://openrouter.ai/api/v1/chat/completions", {
-    method: "POST",
-    headers: openRouterHeaders(env),
-    signal: AbortSignal.timeout(openRouterRequestTimeoutMs(env)),
-    body: JSON.stringify({
-      model,
-      temperature: 0,
-      max_tokens: Math.min(Number(env.TRANSCRIPT_CORRECTION_MAX_OUTPUT_TOKENS || "") || 6000, 6000),
-      messages: [
-        {
-          role: "system",
-          content: `You identify only local entity correction patches for a music criticism transcript. Return JSON only. Do not return a rewritten transcript. Each patch must contain an exact substring from the transcript and its corrected replacement. Correct only artist names, album titles, track/song titles, labels, people, publications, places, and related proper nouns.
+  credited: boolean,
+  section: CorrectionSection,
+  sectioned: boolean,
+): Promise<CorrectionPass> {
+  const hasRanked = glossary.references?.some((ref) => ref.origin === "linked_ranked_list");
+  const rankedOnly =
+    sectioned &&
+    credited &&
+    hasRanked &&
+    !glossary.references?.some(
+      (ref) => ref.kind !== "artist" && ["video_review", "video_roundup", "video_album_list"].includes(ref.origin),
+    );
+  const limits = sectioned
+    ? ` For this section, return compact JSON. Include only substantive changed proper-name spellings. Never list an unchanged spelling, casing-only difference, repeated copy of a proposal, general prose edit, or a correctly spoken credit. Give at most the 20 highest-confidence changes across the whole response. If there are none, return {"patches":[]}. Use short find/replace strings. Omit explanations. Return at most three artist/work pairs and only when their spelling needs verification.`
+    : "";
+  const prompt = rankedOnly
+    ? `This video discusses the following independently verified music ranking. Look only for a misspelled performer or track actually mentioned in the editable passage. Use the numbered credits as spelling evidence. Preserve a partial spoken name, articles and every other spoken word. Return only {"patches":[{"find":"short exact substring","replace":"corrected spelling","confidence":0.95}]}, at most 20 distinct changed names. Omit unchanged and casing-only names, explanations, artists, pairs and creditMentions. Do not quote full sentences.
+
+Video: ${metadata.title || metadata.videoId}
+Ranked music credits (rank | performer | track):
+${(glossary.references || [])
+  .filter((r) => r.origin === "linked_ranked_list" && r.kind === "track")
+  .slice(0, 160)
+  .map((r) => [r.rank, r.artist, r.name].join(" | "))
+  .join("\n")}
+
+<transcript>
+${text}
+</transcript>`
+    : buildEntityPatchPrompt(metadata, glossary, text, credited);
+  const body = JSON.stringify({
+    model,
+    temperature: 0,
+    max_tokens: Math.min(Number(env.TRANSCRIPT_CORRECTION_MAX_OUTPUT_TOKENS || "") || 6000, 6000),
+    messages: [
+      {
+        role: "system",
+        content: `You identify only local entity correction patches for a music criticism transcript. Return JSON only. Do not return a rewritten transcript. Each patch must contain an exact substring from the transcript and its corrected replacement. Correct only artist names, album titles, track/song titles, labels, people, publications, places, and related proper nouns.
 
 The Needle Drop transcript correction rules (${STYLE_GUIDE_VERSION}):
 ${styleGuideBullets(TRANSCRIPT_ENTITY_CORRECTION_RULES)}
 
-Never add title quotes, italic markers, bold markers, Markdown, or HTML. Presentation styling is applied later by the Ghost renderer. Do not add, remove, duplicate, reorder, summarize, or rewrite spoken words.`,
-        },
-        {
-          role: "user",
-          content: buildEntityPatchPrompt(metadata, glossary, transcriptText, credited),
-        },
-      ],
-    }),
+Never add title quotes, italic markers, bold markers, Markdown, or HTML. Presentation styling is applied later by the Ghost renderer. Do not add, remove, duplicate, reorder, summarize, or rewrite spoken words.${limits}`,
+      },
+      { role: "user", content: sectionPromptContext(section) + prompt },
+    ],
   });
-  if (!response.ok) throw new Error(`OpenRouter entity patch correction failed: ${response.status} ${await response.text()}`);
+  const endpoint = env.OPENROUTER_API_URL || "https://openrouter.ai/api/v1/chat/completions";
+  const key =
+    sectioned && env.REUSE_EXISTING_TRANSCRIPTS !== "0"
+      ? `transcripts/${metadata.videoId}/entity-sections/v1/${await transcriptDigest(endpoint + "\n" + body)}.json`
+      : undefined;
+  if (key) {
+    try {
+      const checkpoint = await env.ASSETS.get(key);
+      if (checkpoint) {
+        const saved = JSON.parse(await checkpoint.text()) as CorrectionReply;
+        if (saved.truncated === false && Array.isArray(saved.patches) && Array.isArray(saved.artists))
+          return { reply: saved, attempts: 0, cached: true };
+      }
+    } catch (error) {
+      console.warn("Could not read entity correction checkpoint", error);
+    }
+  }
 
+  let attempts = 0;
+  let recovered: CorrectionReply | undefined;
+  const limit = sectioned ? 2 : 1;
+  while (attempts < limit) {
+    attempts++;
+    try {
+      const reply = await requestEntityCorrectionPatches(env, endpoint, body);
+      if (sectioned) {
+        const surface = (s: string) => s.normalize("NFC").replace(/[‘’]/g, "'").toLowerCase();
+        reply.patches = reply.patches
+          .filter((p) => surface(p.find) !== surface(p.replace) && text.includes(p.find))
+          .slice(0, 20);
+        if (Array.isArray(reply.pairs)) reply.pairs = reply.pairs.slice(0, 3);
+      }
+      if (reply.truncated) {
+        // The validator salvages complete entries. Keep that evidence if the retry also fails.
+        recovered ??= reply;
+        continue;
+      }
+      if (key) {
+        try {
+          await env.ASSETS.put(key, JSON.stringify(reply), {
+            httpMetadata: { contentType: "application/json; charset=utf-8" },
+          });
+        } catch (error) {
+          console.warn("Could not checkpoint completed entity corrections", error);
+        }
+      }
+      return { reply, attempts, cached: false };
+    } catch (error) {
+      console.warn("Entity correction request failed; preserving available section evidence", error);
+      if (error instanceof CorrectionRequestError) {
+        if ((error.status < 500 && ![408, 425, 429].includes(error.status)) || error.retryAfterMs > 30000) break;
+        if (attempts < limit) await new Promise((resolve) => setTimeout(resolve, error.retryAfterMs));
+      }
+    }
+  }
+  return { reply: recovered, attempts, cached: false };
+}
+
+async function requestEntityCorrectionPatches(env: Env, endpoint: string, body: string): Promise<CorrectionReply> {
+  const response = await fetch(endpoint, {
+    method: "POST",
+    headers: openRouterHeaders(env),
+    signal: AbortSignal.timeout(openRouterRequestTimeoutMs(env)),
+    body,
+  });
+  if (!response.ok) throw new CorrectionRequestError(response);
   const payload = await response.json<Record<string, unknown>>();
-  const choice = arrayOfRecords(payload.choices)[0];
-  const parsed = readTranscriptPatchResponse(extractOpenRouterText(payload), choice?.finish_reason === "length");
+  const truncated = arrayOfRecords(payload.choices)[0]?.finish_reason === "length";
+  const parsed = readTranscriptPatchResponse(extractOpenRouterText(payload), truncated);
   const record = recordValue(parsed);
-  return { patches: parseEntityCorrectionPatches(parsed), pairs: record?.pairs, creditMentions: record?.creditMentions, artists: Array.isArray(record?.artists) ? record.artists.slice(0,8) : [] };
+  if (
+    !Array.isArray(parsed) &&
+    ![record?.patches, record?.pairs, record?.creditMentions, record?.artists].some(Array.isArray)
+  )
+    throw new Error("Entity correction response has no recognized proposal arrays");
+  return {
+    patches: parseEntityCorrectionPatches(parsed),
+    pairs: record?.pairs,
+    creditMentions: record?.creditMentions,
+    artists: Array.isArray(record?.artists) ? record.artists.slice(0, 8) : [],
+    truncated,
+  };
 }
 
 async function loadExistingCorrectedTranscript(env: Env, videoId: string, transcriptText: string) {
@@ -1977,6 +2316,8 @@ async function loadExistingCorrectedTranscript(env: Env, videoId: string, transc
   const key = `transcripts/${videoId}.corrected.txt`;
   const existing = await env.ASSETS.get(key);
   if (!existing) return undefined;
+  if (existing.customMetadata?.correctionCoverage === "incomplete" ||
+      existing.customMetadata?.source === "openrouter_patch_skipped_long_transcript") return undefined;
   const text = await existing.text();
   if (!text.trim()) return undefined;
   const sourceHash = existing.customMetadata?.sourceSha256;
@@ -2235,6 +2576,9 @@ function punctuationRepairImproved(
 }
 
 function buildEntityPatchPrompt(metadata: VideoPayload, glossary: GlossaryResult, transcriptText: string, credited = false) {
+  const ranked = credited ? (glossary.references || []).filter(ref => ref.origin === "linked_ranked_list") : [];
+  const rankedPrompt = ranked.length ? "\nRanked song credits from the linked source, in page order (rank, artist, title). Use only locally spoken names. Give exact find/replace patches, including cross-line names, preserving audible repetitions. A partial artist or an unspoken part of a title must not be expanded.\n" +
+    ranked.slice(0, 400).map(ref => JSON.stringify([ref.rank, ref.artist, ref.name])).join("\n") + "\n" : "";
   return `Return entity correction patches for this transcript.
 
 Rules:
@@ -2263,10 +2607,10 @@ ${JSON.stringify({
   }, null, 2)}
 ${credited ? `
 Attributed music credits (change only an occurrence referring to that specific performer or work):
-${(glossary.references || []).filter(ref => ref.origin !== "musicbrainz_catalog").slice(0,180)
+${(glossary.references || []).filter(ref => ref.origin !== "musicbrainz_catalog" && ref.origin !== "linked_ranked_list").slice(0,180)
     .map(ref => [ref.kind,ref.name,ref.artist].filter(Boolean).join(" | ")).join("\n")}
 ` : ""}
-Reviewed artist's other catalog releases (use only for a work actually named):
+${rankedPrompt}Reviewed artist's other catalog releases (use only for a work actually named):
 ${(glossary.references || []).filter(ref => ref.origin === "musicbrainz_catalog").map(ref => ref.name).join(" | ")}
 
 Video description track hints (capitalization can be promotional):
@@ -2648,11 +2992,11 @@ async function transcriptDigest(text: string) {
   return Buffer.from(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(text))).toString("hex");
 }
 
-async function storeCorrectedTranscript(env: Env, videoId: string, text: string, model: string, source: string, original: string) {
+async function storeCorrectedTranscript(env: Env, videoId: string, text: string, model: string, source: string, original: string, incomplete: boolean) {
   const key = `transcripts/${videoId}.corrected.txt`;
   await env.ASSETS.put(key, text, {
     httpMetadata: { contentType: "text/plain; charset=utf-8" },
-    customMetadata: { videoId, model, source, sourceSha256: await transcriptDigest(original) },
+    customMetadata: { videoId, model, source, sourceSha256: await transcriptDigest(original), correctionCoverage: incomplete ? "incomplete" : "complete" },
   });
   await upsertArtifact(env, videoId, "corrected_transcript", key, text.length, "text/plain; charset=utf-8");
   return key;
@@ -6178,6 +6522,10 @@ async function buildMusicGlossary(metadata: VideoPayload, env: Env): Promise<Glo
     } catch (error) {
       result.sources.push(catalogFailure("musicbrainz", error));
     }
+  }
+  for (const source of await linkedRankedSongCredits(description, env.ASSETS)) {
+    references.push(...source.refs);
+    result.sources.push("linked_ranked_list:" + source.status + ":" + source.url);
   }
   references.push(...monthly);
   if (monthly.length) result.sources.push("youtube_monthly_album_list");
