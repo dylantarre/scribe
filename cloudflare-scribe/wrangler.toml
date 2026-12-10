@@ -93,6 +93,21 @@ X_LONG_FORM_ENABLED = "0"
 # Set this to the connected Instagram Business Account ID before enabling.
 INSTAGRAM_BUSINESS_ACCOUNT_ID = ""
 PUBLIC_BASE_URL = "https://scribe-automation.dylan-fef.workers.dev"
+# Native Facebook Page videos (replaces the Docker-host facebook_reposter). The Page token is the
+# FACEBOOK_PAGE_ACCESS_TOKEN Worker secret; nothing posts until it is set.
+FACEBOOK_VIDEO_ENABLED = "1"
+FACEBOOK_PAGE_ID = "152124549777"
+FACEBOOK_GRAPH_VERSION = "v25.0"
+# The last video the old reposter published went up on YouTube at 2026-11-14T02:12:23Z.
+FACEBOOK_VIDEO_START_AT = "2026-11-14T02:12:24Z"
+FACEBOOK_VIDEO_BACKFILL_AFTER_HOURS = "48"
+FACEBOOK_VIDEO_BACKFILL_GAP_MINUTES = "60"
+FACEBOOK_VIDEO_MIN_GAP_MINUTES = "20"
+FACEBOOK_VIDEO_LONG_DELAY_HOURS = "24"
+FACEBOOK_VIDEO_SHORT_MAX_SECONDS = "180"
+FACEBOOK_VIDEO_MAX_SECONDS = "14400"
+FACEBOOK_VIDEO_MAX_ATTEMPTS = "3"
+FACEBOOK_VIDEO_MESSAGE_TEMPLATE = "{title}"
 
 [ai]
 binding = "AI"
@@ -116,6 +131,11 @@ name = "scribe-transcript-learning-workflow"
 binding = "TRANSCRIPT_LEARNING_WORKFLOW"
 class_name = "TranscriptLearningWorkflow"
 
+[[workflows]]
+name = "scribe-facebook-video-workflow"
+binding = "FACEBOOK_VIDEO_WORKFLOW"
+class_name = "FacebookVideoWorkflow"
+
 [triggers]
 crons = ["*/2 * * * *"]
 
@@ -124,9 +144,20 @@ class_name = "MediaExtractorContainer"
 image = "./container/Dockerfile"
 max_instances = 10
 
+# Full-video downloads need more disk than audio extraction. One upload at a time.
+[[containers]]
+class_name = "FacebookVideoContainer"
+image = "./container/Dockerfile"
+instance_type = "standard-1"
+max_instances = 1
+
 [[durable_objects.bindings]]
 name = "MEDIA_EXTRACTOR"
 class_name = "MediaExtractorContainer"
+
+[[durable_objects.bindings]]
+name = "FACEBOOK_VIDEO_CONTAINER"
+class_name = "FacebookVideoContainer"
 
 [[durable_objects.bindings]]
 name = "DISCORD_GATEWAY"
@@ -139,3 +170,7 @@ new_sqlite_classes = ["MediaExtractorContainer"]
 [[migrations]]
 tag = "v2"
 new_sqlite_classes = ["DiscordGateway"]
+
+[[migrations]]
+tag = "v3"
+new_sqlite_classes = ["FacebookVideoContainer"]

@@ -15,6 +15,26 @@ import { browseArtistReleaseGroups, musicBrainzGet, MusicBrainzError } from "./m
 import { applyPairedCatalogAbbreviations, catalogKey, creditedArtistId, matchingCatalogRelease, metadataReferences, releaseReferences, retrospectiveArtist, reviewTrackHints, uniqueMusicReferences, type MusicReference } from "./transcript_music_catalog";
 import { editorVerifiedArtistPatches, roundupTrackCredits } from "./transcript_artist_credits";
 import { Buffer } from "node:buffer";
+import {
+  claimNextFacebookVideo,
+  deferFacebookVideo,
+  enqueueFacebookVideos,
+  facebookMessage,
+  facebookVideoConfig,
+  facebookVideoDetails,
+  facebookVideoQueueSummary,
+  facebookVideoReady,
+  findExistingPageVideo,
+  graphVersion,
+  loadFacebookVideo,
+  markFacebookVideoPosted,
+  probeDecision,
+  recentPageVideos,
+  recordFacebookVideoFailure,
+  redactError,
+  skipFacebookVideo,
+  type FacebookVideoEnv,
+} from "./facebook_video";
 import { Container, getContainer } from "@cloudflare/containers";
 import { DurableObject, WorkflowEntrypoint, WorkflowEvent, WorkflowStep, WorkflowStepConfig } from "cloudflare:workers";
 import { detectRogueTranscriptCommaRules, repairRogueTranscriptCommas } from "./transcript_cleanup";
@@ -71,7 +91,7 @@ type Maybe<T> = T | null | undefined;
 type AudioFormat = "mp3" | "m4a";
 type WorkflowFailureType = "container_capacity" | "youtube_auth" | "style_validation" | "transient" | "permanent";
 
-interface Env {
+interface Env extends FacebookVideoEnv {
   DB: D1Database;
   ASSETS: R2Bucket;
   AI: {
@@ -81,6 +101,8 @@ interface Env {
   TRANSCRIPT_LEARNING_WORKFLOW: Workflow<TranscriptLearningWorkflowPayload>;
   MEDIA_EXTRACTOR: DurableObjectNamespace<MediaExtractorContainer>;
   DISCORD_GATEWAY: DurableObjectNamespace<DiscordGateway>;
+  FACEBOOK_VIDEO_WORKFLOW: Workflow<FacebookVideoWorkflowPayload>;
+  FACEBOOK_VIDEO_CONTAINER: DurableObjectNamespace<FacebookVideoContainer>;
   CHANNELS?: string;
   GHOST_URL?: string;
   GHOST_ADMIN_API_KEY?: string;
@@ -470,6 +492,164 @@ export class MediaExtractorContainer extends Container {
   }
 }
 
+/** Downloads full YouTube videos and uploads them to the Facebook Page. Larger disk than audio extraction. */
+export class FacebookVideoContainer extends Container {
+  defaultPort = 8080;
+  sleepAfter = "10m";
+
+  override async onActivityExpired() {
+    await this.destroy();
+  }
+}
+
+interface FacebookVideoWorkflowPayload {
+  videoId: string;
+}
+
+const FACEBOOK_VIDEO_CONTAINER_NAME = "facebook-video-publisher";
+
+function facebookVideoContainer(env: Env) {
+  return getContainer(env.FACEBOOK_VIDEO_CONTAINER as never, FACEBOOK_VIDEO_CONTAINER_NAME);
+}
+
+/** Publishes one queued YouTube video natively to the Facebook Page. */
+export class FacebookVideoWorkflow extends WorkflowEntrypoint<Env, FacebookVideoWorkflowPayload> {
+  async run(event: WorkflowEvent<FacebookVideoWorkflowPayload>, step: WorkflowStep) {
+    const { videoId } = event.payload;
+    const workflowStep = step as unknown as {
+      do<T>(name: string, configOrCallback: WorkflowStepConfig | (() => Promise<T>), callback?: () => Promise<T>): Promise<T>;
+    };
+    try {
+      const row = await workflowStep.do("load queued video", async () => {
+        const found = await loadFacebookVideo(this.env, videoId);
+        if (!found) throw new Error(`Facebook video ${videoId} is not queued`);
+        return found;
+      });
+      const publishedAtMs = Date.parse(row.published_at || "");
+
+      const probe = await workflowStep.do(
+        "probe youtube video",
+        { retries: { limit: 2, delay: "30 seconds", backoff: "linear" }, timeout: "5 minutes" },
+        async () => {
+          const response = await facebookVideoContainer(this.env).fetch(new Request("http://facebook-video/probe", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ url: row.video_url, videoId, youtubeCookies: youtubeCookies(this.env) }),
+            signal: AbortSignal.timeout(4 * 60 * 1000),
+          }));
+          if (!response.ok) throw new Error(`YouTube probe failed: ${response.status} ${(await response.text()).slice(0, 400)}`);
+          const payload = await response.json<{ duration?: number | null; live_status?: string | null }>();
+          return { duration: payload.duration ?? null, live_status: payload.live_status ?? null };
+        },
+      );
+
+      const decision = probeDecision(probe, publishedAtMs, Date.now(), facebookVideoConfig(this.env));
+      if (decision.action === "defer") {
+        await workflowStep.do("defer video", async () => {
+          await deferFacebookVideo(this.env, videoId, decision.untilMs, decision.reason, probe.duration);
+          return { deferredUntil: decision.untilMs };
+        });
+        return { videoId, deferred: decision.reason };
+      }
+      if (decision.action === "skip") {
+        await workflowStep.do("skip video", async () => {
+          await skipFacebookVideo(this.env, videoId, decision.reason, probe.duration);
+          return { skipped: decision.reason };
+        });
+        return { videoId, skipped: decision.reason };
+      }
+
+      // A previous attempt can publish and still fail before recording it. Never upload twice.
+      const existing = await workflowStep.do(
+        "check page for existing video",
+        { retries: { limit: 3, delay: "30 seconds", backoff: "exponential" } },
+        async () => {
+          const match = findExistingPageVideo(await recentPageVideos(this.env), row.title, publishedAtMs);
+          return match ? { id: match.id, permalink_url: match.permalink_url ?? null } : null;
+        },
+      );
+      if (existing) {
+        await workflowStep.do("record existing facebook video", async () => {
+          await markFacebookVideoPosted(this.env, videoId, {
+            kind: "existing",
+            facebookVideoId: existing.id,
+            permalinkUrl: existing.permalink_url ? new URL(existing.permalink_url, "https://www.facebook.com").toString() : null,
+            durationSeconds: probe.duration,
+            note: "already on the Page",
+          });
+          return { existing: existing.id };
+        });
+        return { videoId, existing: existing.id };
+      }
+
+      // No automatic retry: a repeated upload could publish twice. Failures are rescheduled
+      // by the queue and re-checked against the Page first.
+      const published = await workflowStep.do(
+        "download and publish to facebook",
+        { retries: { limit: 0, delay: "1 second" }, timeout: "60 minutes" },
+        async () => {
+          const response = await facebookVideoContainer(this.env).fetch(new Request("http://facebook-video/facebook-video", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              url: row.video_url,
+              videoId,
+              title: row.title,
+              message: facebookMessage(this.env, row),
+              pageId: this.env.FACEBOOK_PAGE_ID,
+              accessToken: this.env.FACEBOOK_PAGE_ACCESS_TOKEN,
+              graphVersion: graphVersion(this.env),
+              youtubeCookies: youtubeCookies(this.env),
+            }),
+            signal: AbortSignal.timeout(58 * 60 * 1000),
+          }));
+          const text = await response.text();
+          if (!response.ok) throw new Error(redactError(`Facebook publish failed: ${response.status} ${text.slice(0, 900)}`, this.env));
+          const payload = JSON.parse(text) as { kind: string; facebookVideoId?: string | null; postId?: string | null; duration?: number | null };
+          await markFacebookVideoPosted(this.env, videoId, {
+            kind: payload.kind,
+            facebookVideoId: payload.facebookVideoId,
+            postId: payload.postId,
+            durationSeconds: payload.duration ?? probe.duration,
+          });
+          return payload;
+        },
+      );
+
+      if (published.facebookVideoId) {
+        await workflowStep.do(
+          "record facebook permalink",
+          { retries: { limit: 3, delay: "1 minute", backoff: "linear" } },
+          async () => {
+            const details = await facebookVideoDetails(this.env, String(published.facebookVideoId));
+            const permalink = details.permalink_url ? new URL(details.permalink_url, "https://www.facebook.com").toString() : null;
+            await this.env.DB.prepare(
+              "UPDATE facebook_video_posts SET permalink_url = ?, facebook_post_id = COALESCE(facebook_post_id, ?), updated_at = ? WHERE video_id = ?",
+            ).bind(permalink, details.post_id ?? null, Date.now(), videoId).run();
+            return { permalink };
+          },
+        ).catch(() => undefined);
+      }
+      return { videoId, published: published.kind };
+    } catch (error) {
+      await recordFacebookVideoFailure(this.env, videoId, workflowFailureMessage(error));
+      throw error;
+    }
+  }
+}
+
+async function runFacebookVideoQueue(env: Env) {
+  if (!facebookVideoReady(env)) return;
+  await enqueueFacebookVideos(env);
+  const claimed = await claimNextFacebookVideo(env, (row) => `fbv-${row.video_id}-${row.attempts + 1}-${Date.now()}`.replace(/[^a-zA-Z0-9_-]/g, "_").slice(0, 100));
+  if (!claimed?.workflow_id) return;
+  try {
+    await env.FACEBOOK_VIDEO_WORKFLOW.create({ id: claimed.workflow_id, params: { videoId: claimed.video_id } });
+  } catch (error) {
+    await recordFacebookVideoFailure(env, claimed.video_id, `workflow create failed: ${workflowFailureMessage(error)}`);
+  }
+}
+
 /** Keeps the one Discord Gateway connection needed for queue reaction events. */
 export class DiscordGateway extends DurableObject<Env> {
   private socket?: WebSocket;
@@ -753,6 +933,12 @@ export default {
       return ensureDiscordGateway(env);
     }
 
+    if (request.method === "GET" && url.pathname === "/facebook/videos") {
+      const auth = requireAutomationSecret(request, env);
+      if (auth) return auth;
+      return json(await facebookVideoQueueSummary(env));
+    }
+
     if (request.method === "GET" && url.pathname === "/discord/writers/search") {
       const auth = requireAutomationSecret(request, env);
       if (auth) return auth;
@@ -869,6 +1055,7 @@ export default {
     ctx.waitUntil(createWeeklyReleaseHighlightsDraft(env).then(() => reconcileWeeklyReleaseHighlightClaims(env)));
     ctx.waitUntil(syncWeeklyReleaseHighlightsStates(env));
     ctx.waitUntil(syncInstagramToX(env).catch((error) => console.error("Instagram-to-X bridge failed", error)));
+    ctx.waitUntil(runFacebookVideoQueue(env).catch((error) => console.error("Facebook video queue failed", error)));
   },
 };
 

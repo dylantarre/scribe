@@ -11,7 +11,7 @@ RUN apt-get update \
 
 COPY --from=deno /deno /usr/local/bin/deno
 
-RUN pip install --no-cache-dir "yt-dlp[default]==2026.10.26"
+RUN pip install --no-cache-dir "yt-dlp[default]==2026.10.26" "requests==2.32.5"
 
 WORKDIR /app
 COPY extractor.py /app/extractor.py
