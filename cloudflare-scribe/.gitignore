@@ -1,0 +1,6 @@
+# Never commit plaintext browser credential exports.
+*youtube*cookies*.txt
+*youtube*cookie*.txt
+
+node_modules/
+.wrangler/

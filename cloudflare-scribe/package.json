@@ -1,0 +1,25 @@
+{
+  "name": "scribe-automation",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "check": "tsc --noEmit",
+    "test": "node --experimental-strip-types --test tests/*.test.ts",
+    "deploy": "wrangler deploy",
+    "dev": "wrangler dev --test-scheduled",
+    "migrate:local": "wrangler d1 migrations apply scribe-automation --local",
+    "migrate:remote": "wrangler d1 migrations apply scribe-automation --remote",
+    "youtube-cookie:refresh": "python3 scripts/refresh_youtube_cookies.py",
+    "secret:sync": "python3 scripts/sync_wrangler_secrets.py"
+  },
+  "dependencies": {
+    "@cloudflare/containers": "^0.3.7"
+  },
+  "devDependencies": {
+    "@cloudflare/workers-types": "^4.20260702.1",
+    "@types/node": "^24.0.10",
+    "typescript": "^5.9.2",
+    "wrangler": "^4.107.0"
+  }
+}
