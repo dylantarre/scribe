@@ -472,12 +472,6 @@ def audio_content_type(path: Path) -> str:
     return "audio/mpeg"
 
 
-if __name__ == "__main__":
-    server = ThreadingHTTPServer(("0.0.0.0", PORT), Handler)
-    print(f"media extractor listening on :{PORT}")
-    server.serve_forever()
-
-
 # ---------------------------------------------------------------------------
 # Facebook Page video publishing
 # ---------------------------------------------------------------------------
@@ -675,3 +669,9 @@ def publish_facebook_video(payload: dict[str, object]) -> dict[str, object]:
         return {**result, **details}
     finally:
         shutil.rmtree(path.parent, ignore_errors=True)
+
+
+if __name__ == "__main__":
+    server = ThreadingHTTPServer(("0.0.0.0", PORT), Handler)
+    print(f"media extractor listening on :{PORT}")
+    server.serve_forever()
