@@ -171,10 +171,10 @@ export async function enqueueFacebookVideos(env: FacebookVideoEnv, nowMs = Date.
     `SELECT v.video_id, v.video_url, v.title, v.channel_title, v.published_at
        FROM videos v
        LEFT JOIN facebook_video_posts f ON f.video_id = v.video_id
-      WHERE f.video_id IS NULL AND v.published_at IS NOT NULL
+      WHERE f.video_id IS NULL AND v.published_at IS NOT NULL AND v.published_at >= ?
       ORDER BY v.published_at ASC
       LIMIT 200`,
-  ).all<{ video_id: string; video_url: string; title: string | null; channel_title: string | null; published_at: string }>();
+  ).bind(new Date(config.startAtMs).toISOString().replace(/\.\d{3}Z$/, "+00:00")).all<{ video_id: string; video_url: string; title: string | null; channel_title: string | null; published_at: string }>();
 
   let queued = 0;
   for (const video of candidates.results ?? []) {
