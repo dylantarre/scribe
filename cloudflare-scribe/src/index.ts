@@ -103,6 +103,7 @@ interface Env extends FacebookVideoEnv {
   DISCORD_GATEWAY: DurableObjectNamespace<DiscordGateway>;
   FACEBOOK_VIDEO_WORKFLOW: Workflow<FacebookVideoWorkflowPayload>;
   FACEBOOK_VIDEO_CONTAINER: DurableObjectNamespace<FacebookVideoContainer>;
+  FACEBOOK_VIDEO_CONTAINER_VERSION?: string;
   CHANNELS?: string;
   GHOST_URL?: string;
   GHOST_ADMIN_API_KEY?: string;
@@ -508,8 +509,11 @@ interface FacebookVideoWorkflowPayload {
 
 const FACEBOOK_VIDEO_CONTAINER_NAME = "facebook-video-publisher";
 
+// A running instance keeps its image until it stops. Bump FACEBOOK_VIDEO_CONTAINER_VERSION
+// with each container change so the next publish starts a fresh instance on the new image.
 function facebookVideoContainer(env: Env) {
-  return getContainer(env.FACEBOOK_VIDEO_CONTAINER as never, FACEBOOK_VIDEO_CONTAINER_NAME);
+  const version = (env.FACEBOOK_VIDEO_CONTAINER_VERSION || "").replace(/[^a-zA-Z0-9_-]/g, "");
+  return getContainer(env.FACEBOOK_VIDEO_CONTAINER as never, version ? `${FACEBOOK_VIDEO_CONTAINER_NAME}-${version}` : FACEBOOK_VIDEO_CONTAINER_NAME);
 }
 
 /** Publishes one queued YouTube video natively to the Facebook Page. */
