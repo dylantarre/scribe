@@ -31,6 +31,7 @@ SECRET_MAP = {
     "YOUTUBE_COOKIES_BASE64": ["vault_scribe_youtube_cookies_base64"],
     "INSTAGRAM_GRAPH_ACCESS_TOKEN": ["vault_scribe_instagram_graph_access_token"],
     "X_USER_ACCESS_TOKEN": ["vault_scribe_x_user_access_token"],
+    "FACEBOOK_PAGE_ACCESS_TOKEN": ["vault_scribe_facebook_page_access_token"],
 }
 
 OPTIONAL_SECRETS = {"YOUTUBE_COOKIES", "YOUTUBE_COOKIES_BASE64", "INSTAGRAM_GRAPH_ACCESS_TOKEN", "X_USER_ACCESS_TOKEN"}
