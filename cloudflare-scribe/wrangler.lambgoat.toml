@@ -1,0 +1,62 @@
+# Strictly isolated Cloudflare Worker for Lambgoat's YouTube -> Facebook native video 30-video test.
+# Deploy with: npx wrangler deploy -c wrangler.lambgoat.toml
+# Never shares D1, workflows, Ghost, Discord, or Facebook Page config with TND's scribe-automation.
+
+name = "lambgoat-facebook-video"
+account_id = "fefa8f581dde47330867051c9c1fbd0c"
+main = "src/lambgoat_video_worker.ts"
+compatibility_date = "2026-07-06"
+compatibility_flags = ["nodejs_compat"]
+workers_dev = true
+
+[vars]
+# Ships disabled / preview mode until Dylan approves the 30-video test preview.
+# Flip FACEBOOK_VIDEO_ENABLED = "1" AND call POST /control/enable to start live posting.
+FACEBOOK_VIDEO_ENABLED = "0"
+FACEBOOK_PAGE_ID = "57429962915"
+FACEBOOK_GRAPH_VERSION = "v25.0"
+FACEBOOK_VIDEO_TEST_BATCH_TAG = "lg-yt-fb-30-test-v1"
+FACEBOOK_VIDEO_MAX_TOTAL_POSTS = "30"
+FACEBOOK_VIDEO_MAX_DAILY_POSTS = "2"
+FACEBOOK_VIDEO_MIN_PAGE_SPACING_MINUTES = "90"
+FACEBOOK_VIDEO_MIN_SECONDS = "180"
+FACEBOOK_VIDEO_MAX_SECONDS = "14400"
+# Afternoon & evening America/New_York windows: clear of On This Day (06:45-10:15 ET)
+# and weekend morning holds (07:00-11:00 ET). Live >=90m Page spacing still applies.
+FACEBOOK_VIDEO_SLOTS_ET = "13:30,19:30"
+FACEBOOK_VIDEO_ERROR_SPIKE_LIMIT = "2"
+# Matches lambgoat-meta-poster verified microAmount -> USD divisor.
+FACEBOOK_VIDEO_EARNINGS_DIVISOR = "100000000"
+FACEBOOK_VIDEO_CONTAINER_VERSION = "v2"
+# Lambgoat Media #social-media channel for preview & auto-pause alerts (optional secret).
+DISCORD_PREVIEW_CHANNEL_ID = "1580066487157268541"
+DISCORD_PROXY_URL = "https://lg-news-drafter.dylan-fef.workers.dev"
+
+[[d1_databases]]
+binding = "DB"
+database_name = "lambgoat-facebook-video"
+# Replace with the created D1 UUID once `wrangler d1 create lambgoat-facebook-video` runs.
+database_id = "PENDING_D1_CREATE"
+migrations_dir = "migrations-lambgoat"
+
+[[workflows]]
+name = "lambgoat-facebook-video-workflow"
+binding = "FACEBOOK_VIDEO_WORKFLOW"
+class_name = "LambgoatFacebookVideoWorkflow"
+
+[triggers]
+crons = ["*/5 * * * *"]
+
+[[containers]]
+class_name = "FacebookVideoContainer"
+image = "./container/Dockerfile"
+instance_type = "standard-1"
+max_instances = 1
+
+[[durable_objects.bindings]]
+name = "FACEBOOK_VIDEO_CONTAINER"
+class_name = "FacebookVideoContainer"
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["FacebookVideoContainer"]
