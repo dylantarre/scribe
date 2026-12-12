@@ -649,9 +649,10 @@ export async function seedLambgoatQueue(
     else rejected++;
 
     const notes = item.copyrightNotes ? `${screen.notes} ${item.copyrightNotes}` : screen.notes;
-    const scheduledDate = item.scheduledDate || slot.scheduledDate;
-    const scheduledSlot = item.scheduledSlot || slot.scheduledSlot;
-    const scheduledAt = item.scheduledAt ?? slot.scheduledAt;
+    const useOverrideSchedule = Boolean(options.startDateEt);
+    const scheduledDate = useOverrideSchedule ? slot.scheduledDate : item.scheduledDate || slot.scheduledDate;
+    const scheduledSlot = useOverrideSchedule ? slot.scheduledSlot : item.scheduledSlot || slot.scheduledSlot;
+    const scheduledAt = useOverrideSchedule ? slot.scheduledAt : item.scheduledAt ?? slot.scheduledAt;
     const queueOrder = item.queueOrder ?? i + 1;
 
     await env.DB.prepare(

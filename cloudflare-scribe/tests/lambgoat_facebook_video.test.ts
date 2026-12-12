@@ -274,7 +274,7 @@ test("end-to-end D1 lifecycle: preview gating, >=90m spacing, daily/total caps, 
   const manifest = JSON.parse(fs.readFileSync(manifestPath, "utf8")) as { selected_30: LambgoatSeedItem[] };
 
   // 1. Seed all 30 screened videos cleanly.
-  const seeded = await seedLambgoatQueue(env, manifest.selected_30, { startDateEt: "2026-12-14" });
+  const seeded = await seedLambgoatQueue(env, manifest.selected_30, { startDateEt: "2026-12-12" });
   assert.equal(seeded.queued, 30);
   assert.equal(seeded.quarantined, 0);
   assert.equal(seeded.rejected, 0);

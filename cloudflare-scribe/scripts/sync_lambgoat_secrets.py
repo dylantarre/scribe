@@ -102,7 +102,9 @@ def main() -> int:
     if yt_cookies_b64:
         secrets_to_sync["YOUTUBE_COOKIES_BASE64"] = yt_cookies_b64
 
-    auto_secret = os.environ.get("LAMBGOAT_VIDEO_AUTOMATION_SECRET")
+    auto_secret = os.environ.get("LAMBGOAT_VIDEO_AUTOMATION_SECRET") or load_ansible_secret(
+        ansible_dir, args.host, "vault_scribe_automation_secret"
+    )
     if not auto_secret and args.generate_automation_secret:
         auto_secret = secrets.token_urlsafe(32)
     if auto_secret:

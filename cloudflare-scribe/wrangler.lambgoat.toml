@@ -10,9 +10,8 @@ compatibility_flags = ["nodejs_compat"]
 workers_dev = true
 
 [vars]
-# Ships disabled / preview mode until Dylan approves the 30-video test preview.
-# Flip FACEBOOK_VIDEO_ENABLED = "1" AND call POST /control/enable to start live posting.
-FACEBOOK_VIDEO_ENABLED = "0"
+# Live 30-video test (approved 2026-12-12); hard-capped at 30 videos and protected by auto-pause kill switch.
+FACEBOOK_VIDEO_ENABLED = "1"
 FACEBOOK_PAGE_ID = "57429962915"
 FACEBOOK_GRAPH_VERSION = "v25.0"
 FACEBOOK_VIDEO_TEST_BATCH_TAG = "lg-yt-fb-30-test-v1"
@@ -35,8 +34,7 @@ DISCORD_PROXY_URL = "https://lg-news-drafter.dylan-fef.workers.dev"
 [[d1_databases]]
 binding = "DB"
 database_name = "lambgoat-facebook-video"
-# Replace with the created D1 UUID once `wrangler d1 create lambgoat-facebook-video` runs.
-database_id = "PENDING_D1_CREATE"
+database_id = "e3077049-db1f-4de2-8a15-0ef06c92021e"
 migrations_dir = "migrations-lambgoat"
 
 [[workflows]]
@@ -49,7 +47,8 @@ crons = ["*/5 * * * *"]
 
 [[containers]]
 class_name = "FacebookVideoContainer"
-image = "./container/Dockerfile"
+# Reuses Scribe's verified container image from Cloudflare Registry (identical container/Dockerfile).
+image = "registry.cloudflare.com/fefa8f581dde47330867051c9c1fbd0c/scribe-automation-facebookvideocontainer@sha256:38e7b97aa4683d28cc36aea81d958fdcdae0d9e019f8e0f0bad0fdbe69721f93"
 instance_type = "standard-1"
 max_instances = 1
 

@@ -53,6 +53,7 @@ def main() -> int:
         headers={
             "Authorization": f"Bearer {secret}",
             "Content-Type": "application/json",
+            "User-Agent": "LambgoatFacebookVideo/1.0",
         },
         method="POST",
     )
