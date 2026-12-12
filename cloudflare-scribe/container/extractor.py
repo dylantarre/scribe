@@ -235,6 +235,8 @@ def probe_video(video_url: str, cookie_file: Path | None = None) -> dict[str, ob
         "title": info.get("title"),
         "duration": info.get("duration"),
         "live_status": info.get("live_status"),
+        "track": info.get("track"),
+        "artist": info.get("artist"),
     }
 
 
