@@ -10,6 +10,11 @@
     "dev": "wrangler dev --test-scheduled",
     "migrate:local": "wrangler d1 migrations apply scribe-automation --local",
     "migrate:remote": "wrangler d1 migrations apply scribe-automation --remote",
+    "deploy:lambgoat": "wrangler deploy -c wrangler.lambgoat.toml",
+    "migrate:lambgoat:local": "wrangler d1 migrations apply lambgoat-facebook-video --local -c wrangler.lambgoat.toml",
+    "migrate:lambgoat:remote": "wrangler d1 migrations apply lambgoat-facebook-video --remote -c wrangler.lambgoat.toml",
+    "secret:sync:lambgoat": "python3 scripts/sync_lambgoat_secrets.py",
+    "seed:lambgoat:dry": "python3 scripts/seed_lambgoat_queue.py --dry-run",
     "youtube-cookie:refresh": "python3 scripts/refresh_youtube_cookies.py",
     "secret:sync": "python3 scripts/sync_wrangler_secrets.py"
   },

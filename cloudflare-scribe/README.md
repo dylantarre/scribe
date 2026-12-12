@@ -180,3 +180,38 @@ Also on 2026-07-06, `kvlX6iWXebc` completed end-to-end:
 - Ghost draft created.
 
 The earlier `saOSp-ejvSE` pilot was terminated after exposing an R2 streaming-length issue; the code now buffers extracted audio before writing to R2.
+
+## Lambgoat YouTube → Facebook Native Video Test (`lambgoat-facebook-video`)
+
+Strictly isolated from The Needle Drop's `scribe-automation` Worker (`wrangler.toml`), D1 database, Ghost drafts, and Discord channels. It reuses Scribe's `container/Dockerfile` (`FacebookVideoContainer`, `standard-1`, max 1 instance) via a separate Wrangler config (`wrangler.lambgoat.toml`), dedicated Worker entrypoint (`src/lambgoat_video_worker.ts`), and dedicated D1 database (`lambgoat-facebook-video`, migrations in `migrations-lambgoat/`).
+
+- **Target Page:** Lambgoat (`57429962915`, Graph `v25.0`), verified token in `~/dev/statscode/.env` (`FB_LAMBGOAT_ACCESS_TOKEN`).
+- **Default State:** Ships disabled (`FACEBOOK_VIDEO_ENABLED = "0"` and D1 `state = 'preview'`). Nothing posts until approved and flipped live.
+- **Cadence & Collision Guard:** Hard cap of 30 videos (`lg-yt-fb-30-test-v1`), max 2/day at `13:30` and `19:30` `America/New_York` (clear of On This Day `06:45–10:15 ET` and weekend morning holds `07:00–11:00 ET`), plus a live `>=90` minute spacing check against `GET /57429962915/posts` before every upload.
+- **Copyright Screening & Kill Switch:** Pre-screened 30-video catalog in `catalogs/lambgoat_30_video_test.json` (preview in `docs/lambgoat-30-video-preview.md`) with 0 YouTube Music attribution cards, 0 Content ID track tags, and 0 `[Music]` caption cues. Re-screens live probe metadata before downloading and auto-pauses immediately if Meta flags/mutes/blocks/unpublishes a video or upload errors spike (`>=2` consecutive or `>=3` in 24h).
+- **30-Day ROI Tracking:** Collects `24h`, `7d`, and `30d` snapshots (`total_video_views`, `total_video_10s_views`, `total_video_60s_excludes_shorter_views`, `post_media_view`, `content_monetization_earnings` with `100000000` microAmount divisor, and engagement) in `lambgoat_video_metrics` (`GET /metrics`).
+
+### Deploy, Seed & Go-Live Sequence
+
+```bash
+# 1. Authenticate Wrangler (if OAuth expired) and create the isolated D1 database
+npx wrangler login
+npx wrangler d1 create lambgoat-facebook-video
+# Put the returned database_id into wrangler.lambgoat.toml, then apply migrations:
+npm run migrate:lambgoat:remote
+
+# 2. Deploy in preview mode (FACEBOOK_VIDEO_ENABLED="0"; Docker required for container image)
+npm run deploy:lambgoat
+
+# 3. Sync secrets (FB Page token, YouTube cookies, AUTOMATION_SECRET, optional Discord proxy token)
+python3 scripts/sync_lambgoat_secrets.py --generate-automation-secret
+
+# 4. Seed the screened 30-video queue and inspect preview (or push to Discord #social-media)
+LAMBGOAT_VIDEO_AUTOMATION_SECRET=... python3 scripts/seed_lambgoat_queue.py --start-date-et 2026-12-14
+curl -H "Authorization: Bearer $LAMBGOAT_VIDEO_AUTOMATION_SECRET" \
+  https://lambgoat-facebook-video.dylan-fef.workers.dev/preview?format=markdown
+
+# 5. After Dylan approves: set FACEBOOK_VIDEO_ENABLED="1" in wrangler.lambgoat.toml, redeploy, and enable
+curl -X POST -H "Authorization: Bearer $LAMBGOAT_VIDEO_AUTOMATION_SECRET" \
+  https://lambgoat-facebook-video.dylan-fef.workers.dev/control/enable
+```
