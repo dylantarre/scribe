@@ -1,4 +1,5 @@
 import { applyTracklistMentions } from "./transcript_tracklist_mentions";
+import { openRouterFetch } from "./ai_gateway";
 import { readTranscriptPatchResponse } from "./transcript_patch_response";
 import { applyCitedMentions } from "./transcript_cited_mentions";
 import { applyCreditAlignment } from "./transcript_credit_alignment";
@@ -114,6 +115,7 @@ interface Env extends FacebookVideoEnv {
   MUSICBRAINZ_USER_AGENT?: string;
   OPENROUTER_API_KEY?: string;
   OPENROUTER_API_URL?: string;
+  AI_GATEWAY_TOKEN?: string;
   OPENROUTER_APP_NAME?: string;
   OPENROUTER_SITE_URL?: string;
   OPENROUTER_REQUEST_TIMEOUT_MS?: string;
@@ -2015,12 +2017,20 @@ async function transcribeAudio(env: Env, videoId: string, audio: AudioArtifactRe
 }
 
 async function runWhisper(env: Env, audio: ArrayBuffer, prompt: string) {
-  return env.AI.run(env.WHISPER_MODEL || "@cf/openai/whisper-large-v3-turbo", {
+  const model = env.WHISPER_MODEL || "@cf/openai/whisper-large-v3-turbo";
+  const input = {
     audio: Buffer.from(audio).toString("base64"),
     task: "transcribe",
     language: "en",
     initial_prompt: prompt || undefined,
-  });
+  };
+  // Through the lg-media AI Gateway for one view of all AI usage; never let the gateway block a transcript.
+  try {
+    return await (env.AI as any).run(model, input, { gateway: { id: "lg-media", metadata: { worker: "scribe-automation" } } });
+  } catch (error) {
+    console.warn(`Whisper via AI Gateway failed (${String(error).slice(0, 160)}); retrying without the gateway`);
+    return env.AI.run(model, input);
+  }
 }
 
 function whisperPromptForSegment(basePrompt: string, previousTexts: string[]) {
@@ -2477,7 +2487,7 @@ Never add title quotes, italic markers, bold markers, Markdown, or HTML. Present
 }
 
 async function requestEntityCorrectionPatches(env: Env, endpoint: string, body: string): Promise<CorrectionReply> {
-  const response = await fetch(endpoint, {
+  const response = await openRouterFetch(env, {
     method: "POST",
     headers: openRouterHeaders(env),
     signal: AbortSignal.timeout(openRouterRequestTimeoutMs(env)),
@@ -2613,7 +2623,7 @@ async function requestPunctuationRestoration(
   model: string,
   retryContext?: string,
 ) {
-  const response = await fetch(env.OPENROUTER_API_URL || "https://openrouter.ai/api/v1/chat/completions", {
+  const response = await openRouterFetch(env, {
     method: "POST",
     headers: openRouterHeaders(env),
     signal: AbortSignal.timeout(openRouterRequestTimeoutMs(env)),
@@ -3633,7 +3643,7 @@ async function formatTranscriptForReadability(
       console.warn("OpenRouter audio formatting changed transcript text, falling back to text formatting");
     }
 
-    const response = await fetch(env.OPENROUTER_API_URL || "https://openrouter.ai/api/v1/chat/completions", {
+    const response = await openRouterFetch(env, {
       method: "POST",
       headers: openRouterHeaders(env),
       signal: AbortSignal.timeout(openRouterRequestTimeoutMs(env)),
@@ -3888,7 +3898,7 @@ async function requestAudioSegmentation(
   audio: ArrayBuffer,
   timeoutMs = openRouterRequestTimeoutMs(env),
 ) {
-  const response = await fetch(env.OPENROUTER_API_URL || "https://openrouter.ai/api/v1/chat/completions", {
+  const response = await openRouterFetch(env, {
     method: "POST",
     headers: openRouterHeaders(env),
     signal: AbortSignal.timeout(timeoutMs),
@@ -3963,7 +3973,7 @@ async function classifyTranscriptEditorially(
 
   const seedBlocks = splitTranscriptBlocksForEditorialClassification(blocks);
   try {
-    const response = await fetch(env.OPENROUTER_API_URL || "https://openrouter.ai/api/v1/chat/completions", {
+    const response = await openRouterFetch(env, {
       method: "POST",
       headers: openRouterHeaders(env),
       signal: AbortSignal.timeout(openRouterRequestTimeoutMs(env)),
@@ -4444,7 +4454,7 @@ async function requestTranscriptLearningPatches(
   const ruleText = rules.length
     ? rules.map((rule) => `- ${rule.changeType}: ${JSON.stringify(rule.find)} -> ${JSON.stringify(rule.replace)} (${rule.examples} human example${rule.examples === 1 ? "" : "s"})`).join("\n")
     : "- No prior human word-correction examples are authorized yet.";
-  const response = await fetch(env.OPENROUTER_API_URL || "https://openrouter.ai/api/v1/chat/completions", {
+  const response = await openRouterFetch(env, {
     method: "POST",
     headers: openRouterHeaders(env),
     signal: AbortSignal.timeout(openRouterRequestTimeoutMs(env)),
